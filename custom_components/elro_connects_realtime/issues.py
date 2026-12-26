@@ -13,7 +13,7 @@ notification clears itself as soon as the hub reports a device.
 
 No @callback decorators here: these run from the event loop and do no I/O, but
 the decorator types as untyped in a lint environment without Home Assistant
-installed, which is what CI runs (see the note in config_flow.py).
+installed, which mypy is configured to reject (see the note in config_flow.py).
 """
 
 from __future__ import annotations

@@ -1,5 +1,6 @@
 [tool.black]
 line-length = 88
+# black 24.2 does not know py313 yet; 3.12 formatting is identical for this code.
 target-version = ["py312"]
 include = '\.pyi?$'
 extend-exclude = '''
@@ -28,8 +29,10 @@ use_parentheses = true
 ensure_newline_before_comments = true
 
 [tool.mypy]
-# 3.12 is the floor for elro-connects-k2-protocol and the version CI lints with.
-python_version = "3.12"
+# 3.13 is what the oldest supported Home Assistant (2025.7, see hacs.json) runs
+# on, and the version CI uses. Home Assistant's own sources use 3.13 syntax, so
+# mypy cannot read them with anything lower.
+python_version = "3.13"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
@@ -43,12 +46,12 @@ warn_no_return = true
 warn_unreachable = true
 strict_equality = true
 
-# Home Assistant and voluptuous are only present in a Home Assistant
-# environment, and voluptuous ships no type information in the versions HA pins.
-# ignore_missing_imports covers both "not installed" (import-not-found) and
-# "installed without py.typed" (import-untyped), so the same config works
-# whether or not the lint environment has them - an inline "type: ignore" on the
-# import cannot, because it turns into an unused-ignore error in the other case.
+# CI installs Home Assistant and the K2 protocol library, so the code is checked
+# against their real types; both ship py.typed. The two overrides below only
+# matter for a checkout where they are missing - a mypy run there stays useful
+# instead of erroring out on every import. ignore_missing_imports is used rather
+# than an inline "type: ignore" on the imports, because that would turn into an
+# unused-ignore error wherever the package is installed.
 [[tool.mypy.overrides]]
 module = [
     "homeassistant.*",
@@ -56,10 +59,6 @@ module = [
 ]
 ignore_missing_imports = true
 
-# CI installs this library so the K2 code paths are checked against its real
-# types (it ships py.typed). The override only matters for a checkout where it
-# was not installed - a mypy run there stays useful instead of erroring out on
-# the import.
 [[tool.mypy.overrides]]
 module = [
     "elro_connects_k2_protocol.*",

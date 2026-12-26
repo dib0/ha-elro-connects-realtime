@@ -199,13 +199,24 @@ After setup, you'll see entities for each of your ELRO Connects devices:
 The integration provides several services for device management:
 
 #### `elro_connects_realtime.test_alarm`
-Test the alarm on a specific device.
+Sound the test alarm of a device. Name the device by targeting one of its entities
+(or the device itself):
 
 ```yaml
 service: elro_connects_realtime.test_alarm
 target:
   entity_id: binary_sensor.smoke_detector_alarm
 ```
+
+or by its sub-device number, which is the `device_id` attribute of its entities:
+
+```yaml
+service: elro_connects_realtime.test_alarm
+data:
+  device_id: 3
+```
+
+Sub-device numbers restart at 1 on every hub, so with more than one hub use a target.
 
 #### `elro_connects_realtime.sync_devices`
 Force synchronization of all devices.
@@ -215,7 +226,7 @@ service: elro_connects_realtime.sync_devices
 ```
 
 #### `elro_connects_realtime.get_device_names`
-Refresh device names from the hub.
+Refresh device names from every configured hub. Takes no fields.
 
 ```yaml
 service: elro_connects_realtime.get_device_names
@@ -372,7 +383,7 @@ Enable [debug logging](#debug-logging) to see every frame; the traffic tally on 
 #### Devices Show as Unavailable
 - Check device battery levels
 - Verify devices are within range of the hub
-- Use the `elro_connects.get_device_names` service to refresh
+- Use the `elro_connects_realtime.sync_devices` service to ask the hub again
 - Restart the integration if issues persist
 
 ### Debug Logging
@@ -467,16 +478,19 @@ own environment.
 ### Setting Up Development Environment
 
 1. Clone this repository
-2. Create a virtual environment: `python3 -m venv venv` (Python 3.12 or newer)
+2. Create a virtual environment: `python3 -m venv venv` (Python 3.13.2 or newer, which is
+   what the pinned Home Assistant needs)
 3. Activate it: `source venv/bin/activate` (Linux/Mac) or `venv\Scripts\activate` (Windows)
 4. Install dependencies: `pip install -r requirements_dev.txt`
 5. Run tests: `pytest`
 6. Run the same checks as CI:
    ```bash
-   black --check custom_components/ elro_test_tool.py
-   isort --check-only custom_components/ elro_test_tool.py
+   black --check custom_components/ elro_test_tool.py tests/
+   isort --check-only custom_components/ elro_test_tool.py tests/
    mypy custom_components/ elro_test_tool.py
    ```
+   The tests in `tests/` need no hardware: they run the integration against a fake K1 hub
+   on a loopback UDP port and a fake K2 gateway.
    The lint pins in `requirements_dev.txt` match `.github/workflows/ci.yml`; keep them in
    sync so local runs and CI agree.
 

@@ -2,9 +2,9 @@
 
 All K2 wire handling (XOR framing, CMD_CODE routing, status decoding, device
 profiles) lives in ``elro_connects_k2_protocol``. This module only adapts that
-library's ``K2Gateway`` to the interface the rest of this integration expects:
-a ``dict[int, ElroDevice]`` plus update callbacks, exactly like the K1
-``ElroConnectsHub``.
+library's ``K2Gateway`` to the ``ElroHub`` interface the rest of this
+integration expects: a ``dict[int, ElroDevice]`` plus update callbacks, exactly
+like the K1 ``ElroConnectsHub``.
 
 Library: https://github.com/ldebruijn/elro-connects-k2-protocol
 """
@@ -15,8 +15,8 @@ import asyncio
 import ipaddress
 import logging
 import socket
-from datetime import datetime
-from typing import Any, Callable, NamedTuple
+from datetime import datetime, timezone
+from typing import Any, NamedTuple
 
 from elro_connects_k2_protocol.gateway import K2Gateway
 from elro_connects_k2_protocol.models import AlarmState, SubDevice, UpdateSource
@@ -32,6 +32,7 @@ from .const import (
     PROTOCOL_K2,
 )
 from .device import ElroDevice
+from .models import ElroHub
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,13 +70,12 @@ _LIBRARY_CMD_CODES = frozenset({0, 11, 13, 17, 19, 55, 56, 62, 66})
 _HEXDUMP_BYTES = 64
 
 
-class ElroK2Hub:
+class ElroK2Hub(ElroHub):
     """Communicate with an ELRO Connects K2 hub through the protocol library."""
 
     def __init__(self, host: str, device_id: str) -> None:
         """Initialize the hub."""
-        self._host = host
-        self._device_id = device_id
+        super().__init__(host, device_id)
         self._gateway = K2Gateway(host, device_id)
         # The library dispatches only the CMD_CODEs in _LIBRARY_CMD_CODES, which
         # leaves the alarm trigger unhandled, and it offers no raw-frame hook.
@@ -105,19 +105,14 @@ class ElroK2Hub:
         # this is the difference between "no devices paired" and "the hub is not
         # listening to us" - see async_sync_devices.
         self._session_armed: bool | None = None
-        self._devices: dict[int, ElroDevice] = {}
-        self._device_update_callbacks: list[Callable[[ElroDevice], None]] = []
         self._running = False
-        self._reloading = False
         self._keepalive_task: asyncio.Task[None] | None = None
-        # The library keeps one set of collect buffers per gateway, so two
-        # overlapping syncs (scheduled poll + service call) would interleave.
+        # Serialises every exchange with the hub. The library keeps one set of
+        # collect buffers and one pending activation acknowledgement per
+        # gateway, so two overlapping syncs (scheduled poll + service call)
+        # would interleave, and two overlapping activations would leave one of
+        # them waiting for an acknowledgement the other consumed.
         self._sync_lock = asyncio.Lock()
-
-    @property
-    def devices(self) -> dict[int, ElroDevice]:
-        """Return all devices."""
-        return self._devices
 
     @property
     def protocol(self) -> str:
@@ -145,35 +140,12 @@ class ElroK2Hub:
         """
         return self._frames_received
 
-    def add_device_update_callback(
-        self, callback: Callable[[ElroDevice], None]
-    ) -> None:
-        """Add a callback for device updates."""
-        if callback not in self._device_update_callbacks:
-            self._device_update_callbacks.append(callback)
-            _LOGGER.debug(
-                "Added device update callback, total: %d",
-                len(self._device_update_callbacks),
-            )
-
-    def remove_device_update_callback(
-        self, callback: Callable[[ElroDevice], None]
-    ) -> None:
-        """Remove a callback for device updates."""
-        if callback in self._device_update_callbacks:
-            self._device_update_callbacks.remove(callback)
-            _LOGGER.debug(
-                "Removed device update callback, total: %d",
-                len(self._device_update_callbacks),
-            )
-
     async def async_start(self) -> None:
         """Start the hub connection and fetch the initial device state."""
         if self._running:
             return
 
         self._running = True
-        self._reloading = False
 
         try:
             self._gateway.add_update_callback(self._handle_gateway_update)
@@ -194,18 +166,17 @@ class ElroK2Hub:
             self._keepalive_task = asyncio.create_task(self._async_keepalive())
 
             _LOGGER.info(
-                "ELRO Connects hub started successfully (Protocol: %s, %d devices)",
-                self.protocol,
+                "ELRO Connects K2 hub at %s started (%d device(s))",
+                self._host,
                 len(self._devices),
             )
-        except Exception as ex:
-            _LOGGER.error("Failed to start ELRO Connects hub: %s", ex)
+        except Exception:
+            # Logged by the caller, which also knows whether it will retry.
             await self.async_stop()
             raise
 
     async def async_stop(self) -> None:
         """Stop the hub connection."""
-        _LOGGER.info("Stopping ELRO Connects hub (reloading: %s)", self._reloading)
         self._running = False
 
         if self._keepalive_task and not self._keepalive_task.done():
@@ -216,37 +187,33 @@ class ElroK2Hub:
                 pass
         self._keepalive_task = None
 
-        self._gateway.remove_update_callback(self._handle_gateway_update)
+        # Guarded: the library raises on a callback it does not have, and
+        # stopping twice must not fail.
+        try:
+            self._gateway.remove_update_callback(self._handle_gateway_update)
+        except ValueError:
+            pass
         await self._gateway.disconnect()
 
-        if not self._reloading:
-            self._device_update_callbacks.clear()
-            _LOGGER.info("ELRO Connects hub stopped and callbacks cleared")
-        else:
-            _LOGGER.info("ELRO Connects hub stopped (callbacks preserved for reload)")
+        self._device_update_callbacks.clear()
+        _LOGGER.debug("ELRO Connects K2 hub at %s stopped", self._host)
 
-    async def async_reload_safe(self) -> None:
-        """Reconnect without losing device state or entity callbacks."""
-        _LOGGER.info("Safely reloading ELRO Connects hub connection")
-        self._reloading = True
+    async def _async_activate(self) -> bool:
+        """Re-activate the session and remember whether the hub acknowledged.
 
-        await self._gateway.disconnect()
-        await self._gateway.connect()
-        self._instrument_transport()
-        self._log_socket_details()
-        await self.async_sync_devices()
-
-        self._reloading = False
-        _LOGGER.info("Safe reload completed")
+        The hub ignores APP_SEND until the session has been activated. Callers
+        hold _sync_lock.
+        """
+        self._session_armed = await self._gateway.activate()
+        return self._session_armed
 
     async def async_sync_devices(self) -> None:
         """Refresh every device (CMD_CODE 54) and their names (CMD_CODE 24)."""
         async with self._sync_lock:
-            # The hub ignores APP_SEND until the session has been re-activated,
-            # and activate() reports whether it acknowledged this one. The
-            # library retries the sync itself when it did not, so a False here
-            # is diagnosis rather than something to act on.
-            self._session_armed = await self._gateway.activate()
+            # The library retries the sync itself when the activation went
+            # unacknowledged, so a False here is diagnosis rather than something
+            # to act on.
+            await self._async_activate()
             devices = await self._gateway.sync_devices()
 
         if not devices:
@@ -280,15 +247,15 @@ class ElroK2Hub:
     async def async_sync_device_status(self) -> None:
         """Refresh device status.
 
-        The K2 answers status and names through the same CMD_CODE 54 sync, so
-        this is the same call as ``async_sync_devices``.
+        The library's sync fetches status and names in one go, so this is the
+        same call as ``async_sync_devices``.
         """
         await self.async_sync_devices()
 
     async def async_get_device_names(self) -> None:
         """Fetch the sub-device nicknames stored in the hub (CMD_CODE 24 -> 17)."""
         async with self._sync_lock:
-            await self._gateway.activate()
+            await self._async_activate()
             names = await self._gateway.sync_device_names()
 
         _LOGGER.debug("K2 name sync returned %d name(s): %s", len(names), names)
@@ -298,8 +265,8 @@ class ElroK2Hub:
             if device is None or not name or device.name == name:
                 continue
             device.name = name
-            device.last_seen = datetime.now()
-            _LOGGER.info("K2: Device %d name: %s", sub_id, name)
+            device.touch()
+            _LOGGER.debug("K2: Device %d name: %s", sub_id, name)
             self._notify_device_update(device)
 
     async def async_test_device_alarm(self, device_id: int) -> None:
@@ -318,21 +285,27 @@ class ElroK2Hub:
             )
             return
 
-        await self._gateway.activate()
-        self._gateway.send_device_action(device_id, action)
+        async with self._sync_lock:
+            await self._async_activate()
+            self._gateway.send_device_action(device_id, action)
         _LOGGER.info("Sent alarm test to device %d (payload %s)", device_id, action)
 
     async def _async_keepalive(self) -> None:
-        """Re-activate the session so the hub keeps accepting commands."""
-        # async_stop cancels this task, so the sleep is the only exit point.
-        while self._running:
+        """Re-activate the session so the hub keeps accepting commands.
+
+        async_stop cancels this task, so the sleep is the only exit point.
+        """
+        while True:
+            await asyncio.sleep(K2_KEEPALIVE_SECONDS)
+            _LOGGER.debug("K2 keepalive: %s", self.traffic_summary())
+            if self._sync_lock.locked():
+                # A sync or a command is in flight, and each of those starts
+                # with an activation of its own.
+                continue
             try:
-                await asyncio.sleep(K2_KEEPALIVE_SECONDS)
-                _LOGGER.debug("K2 keepalive: %s", self.traffic_summary())
-                await self._gateway.activate()
-            except asyncio.CancelledError:
-                break
-            except Exception as ex:
+                async with self._sync_lock:
+                    await self._async_activate()
+            except Exception as ex:  # pylint: disable=broad-except
                 _LOGGER.error("Error in K2 keepalive: %s", ex)
 
     def _instrument_transport(self) -> None:
@@ -436,7 +409,7 @@ class ElroK2Hub:
         """Log one received datagram. Never raises: this sits in the RX path."""
         try:
             self._frames_received += 1
-            self._last_frame_received = datetime.now()
+            self._last_frame_received = datetime.now(timezone.utc)
             from_hub = addr[0] == self._host
             # Decoded even with debug off: the undecodable case is warned about
             # either way, and the traffic rate here is a few frames a minute.
@@ -532,7 +505,7 @@ class ElroK2Hub:
             {capability.key for capability in device.capabilities},
             device.valve_open,
         )
-        device.last_seen = datetime.now()
+        device.touch()
 
         if notification.alarm_state in _TRIGGERED_STATES:
             _LOGGER.warning(
@@ -556,7 +529,9 @@ class ElroK2Hub:
         """Handle a device update coming from the protocol library.
 
         Called straight from the library's UDP receive callback for every push
-        (CMD_CODE 19), poll response (CMD_CODE 55/56) and pairing event.
+        (CMD_CODE 19) and pairing event (CMD_CODE 62). Poll responses (CMD_CODE
+        55/56) do not come through here: the library only collects those, and
+        async_sync_devices applies the collected result.
         """
         device = self._update_device(sub_id, sub_device)
         _LOGGER.debug(
@@ -601,25 +576,10 @@ class ElroK2Hub:
             device.name = sub_device.nickname
         elif not device.name:
             device.name = f"{profile.name} {sub_id}"
-        device.last_seen = datetime.now()
+        device.touch()
 
         self._notify_device_update(device)
         return device
-
-    def _get_or_create_device(self, device_id: int) -> ElroDevice:
-        """Get existing device or create new one."""
-        if device_id not in self._devices:
-            self._devices[device_id] = ElroDevice(device_id, self._device_id)
-            _LOGGER.info("Created new device: %d", device_id)
-        return self._devices[device_id]
-
-    def _notify_device_update(self, device: ElroDevice) -> None:
-        """Notify callbacks of device update."""
-        for callback in self._device_update_callbacks:
-            try:
-                callback(device)
-            except Exception as ex:
-                _LOGGER.error("Error in device update callback: %s", ex)
 
 
 class AlarmNotification(NamedTuple):

@@ -6,7 +6,7 @@
 black==24.2.0
 isort==5.13.2
 flake8==7.0.0
-mypy==1.9.0
+mypy==2.5.0
 
 # Testing
 pytest==8.4.1
@@ -14,11 +14,16 @@ pytest-asyncio==1.1.0
 pytest-cov==6.2.1
 pytest-homeassistant-custom-component==0.13.269
 
-# K2 protocol library (also declared in manifest.json; needs Python >= 3.12)
+# K2 protocol library (also declared in manifest.json)
 elro-connects-k2-protocol==0.1.1
 
-# Home Assistant core (for development and testing)
+# Home Assistant core (for development and testing; needs Python >= 3.13.2).
+# pytest-homeassistant-custom-component above is the release that goes with it.
 homeassistant==2025.8.0
+
+# Home Assistant 2025.8 pins aiodns 3.5 but leaves pycares open, and aiodns 3.5
+# fails to import with pycares 5.
+pycares<5
 
 # Type stubs
 types-requests==2.31.0.20240125

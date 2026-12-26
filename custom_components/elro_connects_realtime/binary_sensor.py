@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from elro_connects_k2_protocol.models import DeviceCapability
@@ -16,21 +15,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     ATTR_BATTERY_LEVEL,
-    ATTR_DEVICE_ID,
-    ATTR_DEVICE_TYPE,
-    ATTR_LAST_SEEN,
-    DATA_CREATED_UNIQUE_IDS,
     DEVICE_STATE_ALARM,
     DEVICE_STATE_OPEN,
-    DOMAIN,
     PROTOCOL_K2,
     ElroDeviceTypes,
 )
 from .device import ElroDevice
+from .entity import ElroEntity, async_setup_device_entities
 from .k2_hub import TRIGGERED_ALARM_STATES
 from .models import ElroHub
-
-_LOGGER = logging.getLogger(__name__)
 
 # Maps the device classes used by the protocol library's device profiles onto
 # Home Assistant binary sensor device classes.
@@ -49,69 +42,33 @@ _CAPABILITY_DEVICE_CLASSES: dict[str, BinarySensorDeviceClass] = {
 }
 
 
+# K1 device types that report an alarm, with the name their entity gets.
+_K1_ALARM_NAMES = {
+    ElroDeviceTypes.CO_ALARM: "CO Alarm",
+    ElroDeviceTypes.WATER_ALARM: "Water Alarm",
+    ElroDeviceTypes.HEAT_ALARM: "Heat Alarm",
+    ElroDeviceTypes.FIRE_ALARM: "Fire Alarm",
+}
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up ELRO Connects binary sensor platform."""
-    entry_data = hass.data[DOMAIN][config_entry.entry_id]
-    hub: ElroHub = entry_data["hub"]
-    # Shared with the sensor platform; see the note there on why this is per
-    # config entry rather than module state.
-    created: set[str] = entry_data[DATA_CREATED_UNIQUE_IDS]
-
-    entities = []
-
-    # Create binary sensors for existing devices
-    for device in hub.devices.values():
-        new_entities = _create_binary_sensors_for_device(device, hub, created)
-        for entity in new_entities:
-            if entity.unique_id not in created:
-                entities.append(entity)
-                created.add(entity.unique_id)
-            else:
-                _LOGGER.debug("Skipping duplicate entity: %s", entity.unique_id)
-
-    if entities:
-        async_add_entities(entities, True)
-        _LOGGER.info("Created %d binary sensor entities", len(entities))
-
-    # Set up callback for new devices
-    def _async_device_updated(device: ElroDevice) -> None:
-        """Handle device updates."""
-        # Only create entities for devices that have a type (meaning they've received status updates)
-        if not device.device_type:
-            return
-
-        new_entities = _create_binary_sensors_for_device(device, hub, created)
-        entities_to_add = []
-
-        for entity in new_entities:
-            if entity.unique_id not in created:
-                entities_to_add.append(entity)
-                created.add(entity.unique_id)
-
-        if entities_to_add:
-            async_add_entities(entities_to_add, True)
-            _LOGGER.info(
-                "Added %d new binary sensor entities for device %d",
-                len(entities_to_add),
-                device.id,
-            )
-
-    hub.add_device_update_callback(_async_device_updated)
+    async_setup_device_entities(
+        hass, config_entry, async_add_entities, _create_binary_sensors_for_device
+    )
 
 
 def _create_binary_sensors_for_device(
     device: ElroDevice, hub: ElroHub, created: set[str]
 ) -> list[ElroConnectsBinarySensor]:
-    """Create binary sensors for a device based on its type."""
-    entities: list[ElroConnectsBinarySensor] = []
-
-    # Only create entities if device has a type
+    """Return the binary sensors a device should have, based on its type."""
+    # A device has no type until its first status update has arrived.
     if not device.device_type:
-        return entities
+        return []
 
     # K2: the protocol library resolved a device profile, which lists exactly
     # which hazards this device reports. No type-code branching needed.
@@ -123,64 +80,23 @@ def _create_binary_sensors_for_device(
         ]
 
     if device.device_type == ElroDeviceTypes.DOOR_WINDOW_SENSOR:
-        entities.append(ElroConnectsDoorWindowSensor(device, hub, created))
-    elif device.device_type in [
-        ElroDeviceTypes.CO_ALARM,
-        ElroDeviceTypes.WATER_ALARM,
-        ElroDeviceTypes.HEAT_ALARM,
-        ElroDeviceTypes.FIRE_ALARM,
-    ]:
-        entities.append(ElroConnectsAlarmSensor(device, hub, created))
-
-    return entities
+        return [ElroConnectsDoorWindowSensor(device, hub, created)]
+    if device.device_type in _K1_ALARM_NAMES:
+        return [ElroConnectsAlarmSensor(device, hub, created)]
+    return []
 
 
-class ElroConnectsBinarySensor(BinarySensorEntity):
+class ElroConnectsBinarySensor(ElroEntity, BinarySensorEntity):
     """Base class for ELRO Connects binary sensors."""
-
-    def __init__(self, device: ElroDevice, hub: ElroHub, created: set[str]) -> None:
-        """Initialize the binary sensor."""
-        self._device = device
-        self._hub = hub
-        self._created = created
-        self._device_id = device.id
-        self._attr_unique_id = f"{device.unique_id}_{self._sensor_type}"
-        self._attr_device_info = device.device_info
-
-    @property
-    def _sensor_type(self) -> str:
-        """Return the sensor type identifier."""
-        return "sensor"
-
-    @property
-    def name(self) -> str:
-        """Return the name of the sensor."""
-        device_name = self._device.name or f"Device {self._device.id}"
-        return f"{device_name} {self._sensor_name}"
-
-    @property
-    def _sensor_name(self) -> str:
-        """Return the sensor name suffix."""
-        return "Sensor"
-
-    @property
-    def available(self) -> bool:
-        """Return True if entity is available."""
-        return self._device.is_available
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional state attributes."""
-        attrs = {
-            ATTR_DEVICE_ID: self._device.id,
-            ATTR_DEVICE_TYPE: self._device.device_type,
-        }
+        attrs = super().extra_state_attributes
 
-        if self._device.battery_level >= 0:
+        # Above 100 is the FF a hub sends for a device it has no reading for.
+        if 0 <= self._device.battery_level <= 100:
             attrs[ATTR_BATTERY_LEVEL] = self._device.battery_level
-
-        if self._device.last_seen:
-            attrs[ATTR_LAST_SEEN] = self._device.last_seen.isoformat()
 
         # The raw status and the signal let a template read what this platform
         # does not model: the state byte, which distinguishes a fault or a low
@@ -193,29 +109,6 @@ class ElroConnectsBinarySensor(BinarySensorEntity):
             attrs["signal_bars"] = self._device.signal_bars
 
         return attrs
-
-    async def async_added_to_hass(self) -> None:
-        """When entity is added to hass."""
-        # Always register the callback when entity is added
-        self._hub.add_device_update_callback(self._async_device_updated)
-
-        # If device already exists, trigger an immediate update
-        if self._device.id in self._hub.devices:
-            self._device = self._hub.devices[self._device.id]
-            self.async_write_ha_state()
-
-    async def async_will_remove_from_hass(self) -> None:
-        """When entity is removed from hass."""
-        self._hub.remove_device_update_callback(self._async_device_updated)
-        # Untrack so the entity can be recreated if the device comes back.
-        if self.unique_id is not None:
-            self._created.discard(self.unique_id)
-
-    def _async_device_updated(self, device: ElroDevice) -> None:
-        """Handle device updates."""
-        if device.id == self._device.id:
-            self._device = device
-            self.async_write_ha_state()
 
 
 class ElroConnectsDoorWindowSensor(ElroConnectsBinarySensor):
@@ -252,15 +145,7 @@ class ElroConnectsAlarmSensor(ElroConnectsBinarySensor):
     @property
     def _sensor_name(self) -> str:
         """Return the sensor name suffix."""
-        device_type_map = {
-            ElroDeviceTypes.CO_ALARM: "CO Alarm",
-            ElroDeviceTypes.WATER_ALARM: "Water Alarm",
-            ElroDeviceTypes.HEAT_ALARM: "Heat Alarm",
-            ElroDeviceTypes.FIRE_ALARM: "Fire Alarm",
-        }
-        # Handle None device_type safely
-        device_type = self._device.device_type or ""
-        return device_type_map.get(device_type, "Alarm")
+        return _K1_ALARM_NAMES.get(self._device.device_type or "", "Alarm")
 
     @property
     def is_on(self) -> bool:
@@ -320,5 +205,7 @@ class ElroConnectsCapabilitySensor(ElroConnectsBinarySensor):
         """Return additional state attributes."""
         attrs = super().extra_state_attributes
         attrs["alarm_state"] = self._device.alarm_state
+        # Always present on a K2 entity, where the base class leaves it out
+        # while it is empty.
         attrs["raw_status"] = self._device.raw_status
         return attrs
