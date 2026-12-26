@@ -1,4 +1,9 @@
-"""ELRO Connects K1 hub communication with enhanced reliability.
+"""ELRO Connects K1 hub communication.
+
+The K1 speaks plain UTF-8 over UDP port 1025: an ``IOT_KEY?<device id>`` opens
+the conversation, after which commands and replies are JSON objects of the form
+``{"params": {"data": {"cmdId": ..., ...}}}``. Every data message the hub sends
+has to be acknowledged with ``APP_answer_OK``.
 
 K2 hubs are handled by :mod:`.k2_hub`, which wraps the
 ``elro-connects-k2-protocol`` library.
@@ -10,13 +15,12 @@ import asyncio
 import json
 import logging
 import socket
-import threading
-from datetime import datetime, timedelta
-from typing import Any, Callable
-
-from homeassistant.core import HomeAssistant
+import time
+from typing import Any
 
 from .const import (
+    DEFAULT_APP_ID,
+    DEFAULT_CTRL_KEY,
     DEFAULT_PORT,
     DEVICE_STATE_ALARM,
     DEVICE_STATE_CLOSED,
@@ -28,76 +32,93 @@ from .const import (
     ElroDeviceTypes,
 )
 from .device import ElroDevice
+from .models import ElroHub
 
 _LOGGER = logging.getLogger(__name__)
 
+# How often the watchdog looks at the connection, and how long the hub may stay
+# silent before it is reconnected. The coordinator polls every 30 seconds, so
+# two minutes of silence is four unanswered polls.
+WATCHDOG_INTERVAL = 30.0
+SILENCE_BEFORE_RECONNECT = 120.0
 
-class ElroConnectsHub:
-    """Class to communicate with an ELRO Connects K1 hub."""
+# The conversation is also reopened on a fixed schedule, whether or not the hub
+# has gone silent. Kept from the original implementation, which did not record
+# what prompted it.
+PERIODIC_RESET_INTERVAL = 4 * 60 * 60.0
+
+# Pauses in the start-up sequence, kept from the original implementation: the
+# hub answers asynchronously, so each request gets time to be answered before
+# the next one goes out.
+_CONNECT_SETTLE_SECONDS = 2.0
+_REQUEST_SETTLE_SECONDS = 1.0
+
+# Test alarm payloads for EQUIPMENT_CONTROL. Fire alarms use a different one.
+_TEST_PAYLOAD = "BB000000"
+_TEST_PAYLOAD_FIRE_ALARM = "17000000"
+
+# Status byte values shared by all K1 device types.
+_STATUS_NORMAL = "AA"
+_STATUS_ALARM = "BB"
+# The hub fills the status of a device it has not heard from with FF.
+_NO_READING = 0xFF
+
+
+class _K1Protocol(asyncio.DatagramProtocol):
+    """Hand every datagram to the hub that owns the socket."""
+
+    def __init__(self, hub: ElroConnectsHub) -> None:
+        self._hub = hub
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self._hub.handle_datagram(data, addr)
+
+    def error_received(self, exc: Exception) -> None:
+        # Typically ICMP "port unreachable" while the hub is rebooting. The
+        # watchdog reconnects if the silence lasts.
+        _LOGGER.debug("K1 UDP error: %s", exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._hub.handle_connection_lost(self, exc)
+
+
+class ElroConnectsHub(ElroHub):
+    """Communicate with an ELRO Connects K1 hub."""
 
     def __init__(
         self,
         host: str,
         device_id: str,
-        hass: HomeAssistant,
-        ctrl_key: str = "0",
-        app_id: str = "0",
+        ctrl_key: str = DEFAULT_CTRL_KEY,
+        app_id: str = DEFAULT_APP_ID,
         port: int = DEFAULT_PORT,
     ) -> None:
         """Initialize the hub."""
-        self._host = host
+        super().__init__(host, device_id)
         self._port = port
-        self._device_id = device_id
         self._ctrl_key = ctrl_key
         self._app_id = app_id
-        self._hass = hass
 
-        self._socket: socket.socket | None = None
-        self._socket_lock = threading.Lock()  # Protect socket access
+        self._transport: asyncio.DatagramTransport | None = None
+        self._protocol: _K1Protocol | None = None
+        # Resolved address of the hub; filled in on every (re)connect so the
+        # send path never does a DNS lookup on the event loop.
+        self._address: tuple[str, int] | None = None
         self._msg_id = 0
-        self._devices: dict[int, ElroDevice] = {}
         self._running = False
-        self._receive_task: asyncio.Task[None] | None = None
-        self._heartbeat_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
         self._periodic_reset_task: asyncio.Task[None] | None = None
-        self._last_data_received = datetime.now()
-        self._last_connection_reset = datetime.now()
-        self._connection_issues = 0
-
-        self._device_update_callbacks: list[Callable[[ElroDevice], None]] = []
-        self._reloading = False  # Track if we're in reload mode
-
-    @property
-    def devices(self) -> dict[int, ElroDevice]:
-        """Return all devices."""
-        return self._devices
+        # The watchdog and the periodic reset can both decide to reconnect.
+        self._connect_lock = asyncio.Lock()
+        # time.monotonic() of the last datagram, for the watchdog.
+        self._last_data_received = time.monotonic()
 
     @property
     def protocol(self) -> str:
         """Return current protocol."""
         return PROTOCOL_K1
 
-    def add_device_update_callback(
-        self, callback: Callable[[ElroDevice], None]
-    ) -> None:
-        """Add a callback for device updates."""
-        if callback not in self._device_update_callbacks:
-            self._device_update_callbacks.append(callback)
-            _LOGGER.debug(
-                "Added device update callback, total: %d",
-                len(self._device_update_callbacks),
-            )
-
-    def remove_device_update_callback(
-        self, callback: Callable[[ElroDevice], None]
-    ) -> None:
-        """Remove a callback for device updates."""
-        if callback in self._device_update_callbacks:
-            self._device_update_callbacks.remove(callback)
-            _LOGGER.debug(
-                "Removed device update callback, total: %d",
-                len(self._device_update_callbacks),
-            )
+    # -- lifecycle -----------------------------------------------------------
 
     async def async_start(self) -> None:
         """Start the hub connection."""
@@ -105,588 +126,379 @@ class ElroConnectsHub:
             return
 
         self._running = True
-        self._reloading = False
-        self._last_connection_reset = datetime.now()
-
         try:
             await self._async_connect()
 
-            # Start receive task
-            self._receive_task = asyncio.create_task(self._async_receive_data())
-
-            # Start heartbeat task
-            self._heartbeat_task = asyncio.create_task(self._async_heartbeat())
-
-            # Start periodic reset task (every 4 hours)
+            self._watchdog_task = asyncio.create_task(self._async_watchdog())
             self._periodic_reset_task = asyncio.create_task(
                 self._async_periodic_reset()
             )
 
-            # Request initial device status with better sequencing
-            await asyncio.sleep(2)  # Give connection time to establish
-            await self.async_get_device_names()  # Get names first
-            await asyncio.sleep(1)  # Wait for names to be received
-            await self.async_sync_devices()  # Then get status/types
-            await asyncio.sleep(1)  # Wait for status updates
-            await self.async_sync_device_status()  # Finally sync current states
+            # Names first, so a device already has its name by the time its
+            # status creates the entities; then types and states.
+            await asyncio.sleep(_CONNECT_SETTLE_SECONDS)
+            await self.async_get_device_names()
+            await asyncio.sleep(_REQUEST_SETTLE_SECONDS)
+            await self.async_sync_devices()
+            await asyncio.sleep(_REQUEST_SETTLE_SECONDS)
+            await self.async_sync_device_status()
 
-            _LOGGER.info(
-                "ELRO Connects hub started successfully (Protocol: %s)", self.protocol
-            )
-
-        except Exception as ex:
-            _LOGGER.error("Failed to start ELRO Connects hub: %s", ex)
+            _LOGGER.info("ELRO Connects K1 hub at %s started", self._host)
+        except Exception:
+            # Logged by the caller, which also knows whether it will retry.
             await self.async_stop()
             raise
 
-    async def _async_connect(self) -> None:
-        """Establish connection to the hub."""
-        # Close existing socket if any
-        if self._socket:
-            self._socket.close()
-            self._socket = None
-
-        # Create new UDP socket
-        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._socket.setblocking(False)
-
-        # Get the socket's local address
-        try:
-            local_addr = self._socket.getsockname()
-            _LOGGER.debug("Socket local address: %s", local_addr)
-        except Exception as ex:
-            _LOGGER.debug("Socket not yet bound: %s", ex)
-
-        _LOGGER.info("Connecting to ELRO hub at %s:%d", self._host, self._port)
-
-        # Send initial connection request (always K1 format)
-        await self._async_send_data_raw(f"IOT_KEY?{self._device_id}")
-
-        # Reset connection tracking
-        self._last_data_received = datetime.now()
-        self._connection_issues = 0
-
     async def async_stop(self) -> None:
         """Stop the hub connection."""
-        _LOGGER.info("Stopping ELRO Connects hub (reloading: %s)", self._reloading)
         self._running = False
 
-        # Cancel all tasks
-        for task in [
-            self._receive_task,
-            self._heartbeat_task,
-            self._periodic_reset_task,
-        ]:
-            if task and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-
-        self._receive_task = None
-        self._heartbeat_task = None
-        self._periodic_reset_task = None
-
-        # Close socket
-        if self._socket:
-            self._socket.close()
-            self._socket = None
-
-        # Only clear callbacks if not reloading
-        if not self._reloading:
-            self._device_update_callbacks.clear()
-            _LOGGER.info("ELRO Connects hub stopped and callbacks cleared")
-        else:
-            _LOGGER.info("ELRO Connects hub stopped (callbacks preserved for reload)")
-
-    async def async_reload_safe(self) -> None:
-        """Safely reload the connection without losing device state."""
-        _LOGGER.info("Safely reloading ELRO Connects hub connection")
-        self._reloading = True
-
-        # Keep device state and callbacks but reset connection
-        await self._async_reconnect()
-
-        # Refresh device data
-        await asyncio.sleep(1)
-        await self.async_sync_device_status()
-        await self.async_get_device_names()
-
-        # Force update all devices to refresh entity states
-        await self._refresh_all_devices()
-
-        self._reloading = False
-        _LOGGER.info("Safe reload completed")
-
-    async def _refresh_all_devices(self) -> None:
-        """Force refresh all device states to update entities."""
-        _LOGGER.info("Refreshing %d devices", len(self._devices))
-        for device in self._devices.values():
-            # Mark as recently seen to ensure availability
-            device.last_seen = datetime.now()
-            await self._async_notify_device_update(device)
-        _LOGGER.info("Device refresh completed")
-
-    async def _async_reconnect(self) -> None:
-        """Reconnect to the hub while preserving state."""
-        _LOGGER.info("Reconnecting to ELRO hub")
-
-        # Cancel only receive task to stop current connection
-        if self._receive_task and not self._receive_task.done():
-            self._receive_task.cancel()
+        for task in (self._watchdog_task, self._periodic_reset_task):
+            if task is None or task.done():
+                continue
+            task.cancel()
             try:
-                await self._receive_task
+                await task
             except asyncio.CancelledError:
                 pass
+        self._watchdog_task = None
+        self._periodic_reset_task = None
 
-        # Establish new connection
-        await self._async_connect()
+        self._close_transport()
+        self._device_update_callbacks.clear()
+        _LOGGER.debug("ELRO Connects K1 hub at %s stopped", self._host)
 
-        # Restart receive task
-        self._receive_task = asyncio.create_task(self._async_receive_data())
+    async def _async_connect(self) -> None:
+        """(Re)open the UDP socket and announce ourselves to the hub.
 
-        self._last_connection_reset = datetime.now()
-        _LOGGER.info("Reconnection completed")
+        Device state and the entities' callbacks are untouched, so this is also
+        how a stalled conversation is restarted.
+        """
+        async with self._connect_lock:
+            self._close_transport()
+
+            loop = asyncio.get_running_loop()
+            # Looked up again on every connect, so a hub configured by name is
+            # followed to a new address.
+            infos = await loop.getaddrinfo(
+                self._host, self._port, family=socket.AF_INET, type=socket.SOCK_DGRAM
+            )
+            self._address = (str(infos[0][4][0]), self._port)
+
+            # Any local port will do: unlike the K2, a K1 answers to wherever
+            # the request came from. The socket is left unconnected so a reply
+            # is accepted even if the hub sends it from another source port.
+            self._transport, self._protocol = await loop.create_datagram_endpoint(
+                lambda: _K1Protocol(self), local_addr=("0.0.0.0", 0)
+            )
+            _LOGGER.debug(
+                "Connecting to K1 hub at %s:%d from %s",
+                self._address[0],
+                self._port,
+                self._transport.get_extra_info("sockname"),
+            )
+
+            self._last_data_received = time.monotonic()
+            self._send(f"IOT_KEY?{self._device_id}")
+
+    def _close_transport(self) -> None:
+        """Close the UDP socket, if there is one."""
+        transport, self._transport, self._protocol = self._transport, None, None
+        if transport is not None:
+            transport.close()
+
+    def handle_connection_lost(
+        self, protocol: _K1Protocol, exc: Exception | None
+    ) -> None:
+        """Forget a socket asyncio closed underneath us (a fatal send error).
+
+        The watchdog notices the missing transport on its next pass. A protocol
+        that is not the current one belongs to a socket we closed ourselves.
+        """
+        if protocol is not self._protocol:
+            return
+        _LOGGER.warning("Connection to the K1 hub at %s lost: %s", self._host, exc)
+        self._transport = None
+        self._protocol = None
+
+    async def _async_watchdog(self) -> None:
+        """Reconnect when the socket is gone or the hub has gone silent.
+
+        Polling is the coordinator's job; this only keeps the conversation
+        alive. async_stop cancels the task, so the sleep is the only exit.
+        """
+        while True:
+            await asyncio.sleep(WATCHDOG_INTERVAL)
+            silent_for = time.monotonic() - self._last_data_received
+            if self._transport is not None and silent_for < SILENCE_BEFORE_RECONNECT:
+                continue
+            # This is the line the K2 reports in the issue tracker keep
+            # quoting, so it says which protocol is talking and what to do
+            # about it: a K2 (SF50GA) hub answers nothing at all on the K1
+            # protocol.
+            _LOGGER.warning(
+                "No data received from the K1 hub at %s for %.0f seconds, "
+                "reconnecting (%d device(s) known). If this repeats and no "
+                "devices appear, the hub may be a K2: remove it and add it "
+                "again with the protocol set to K2",
+                self._host,
+                silent_for,
+                len(self._devices),
+            )
+            await self._async_reconnect()
 
     async def _async_periodic_reset(self) -> None:
-        """Periodically reset connection every 4 hours."""
-        while self._running:
-            try:
-                # Wait for 4 hours (14400 seconds) but check running state periodically
-                for _ in range(480):  # 480 * 30 seconds = 4 hours
-                    if not self._running:
-                        return  # type: ignore[unreachable]
-                    await asyncio.sleep(30)
+        """Reopen the conversation every PERIODIC_RESET_INTERVAL."""
+        while True:
+            await asyncio.sleep(PERIODIC_RESET_INTERVAL)
+            _LOGGER.debug("Scheduled connection reset for the K1 hub at %s", self._host)
+            await self._async_reconnect()
 
-                if self._running:  # Double-check we're still running
-                    _LOGGER.info("Performing scheduled 4-hour connection reset")
-                    await self._async_reconnect()
+    async def _async_reconnect(self) -> None:
+        """Reconnect from a background task, where a failure must not escape.
 
-            except asyncio.CancelledError:
-                break
-            except Exception as ex:
-                _LOGGER.error("Error in periodic reset: %s", ex)
-                # Wait 1 minute before retry, but check running state every 5 seconds
-                for _ in range(12):  # 12 * 5 seconds = 1 minute
-                    if not self._running:
-                        return  # type: ignore[unreachable]
-                    await asyncio.sleep(5)
-
-    async def _async_send_data_raw(self, data: str) -> None:
-        """Send raw data to the hub (for IOT_KEY queries)."""
-        if not self._socket:
-            raise RuntimeError("Socket not initialized")
-
+        A failed attempt (network down, name not resolving) leaves the hub
+        without a transport, which the watchdog retries on its next pass.
+        """
         try:
-            await self._hass.async_add_executor_job(
-                self._send_data_sync, data.encode("utf-8")
+            await self._async_connect()
+        except OSError as ex:
+            _LOGGER.warning(
+                "Could not reconnect to the K1 hub at %s: %s", self._host, ex
             )
-            _LOGGER.debug("Sent raw to %s:%d: %s", self._host, self._port, data)
-        except Exception as ex:
-            _LOGGER.error("Error sending data to %s:%d: %s", self._host, self._port, ex)
-            self._connection_issues += 1
-            if self._connection_issues >= 3:
-                _LOGGER.warning("Multiple send failures, reconnecting")
-                await self._async_reconnect()
-            raise
 
-    async def _async_send_data(self, data: str) -> None:
-        """Send data to the hub as plain JSON."""
-        if not self._socket:
-            raise RuntimeError("Socket not initialized")
+    # -- sending -------------------------------------------------------------
 
-        try:
-            encoded_data = data.encode("utf-8")
-            _LOGGER.debug("Sending K1 message: %s...", data[:100])
+    def _send(self, data: str) -> None:
+        """Send one datagram to the hub."""
+        if self._transport is None or self._address is None:
+            raise ConnectionError(f"Not connected to the K1 hub at {self._host}")
+        _LOGGER.debug("K1 --> %s:%d %s", *self._address, data)
+        self._transport.sendto(data.encode("utf-8"), self._address)
 
-            await self._hass.async_add_executor_job(self._send_data_sync, encoded_data)
-
-        except Exception as ex:
-            _LOGGER.error("Error sending data to %s:%d: %s", self._host, self._port, ex)
-            self._connection_issues += 1
-            if self._connection_issues >= 3:
-                _LOGGER.warning("Multiple send failures, reconnecting")
-                await self._async_reconnect()
-            raise
-
-    def _send_data_sync(self, data: bytes) -> None:
-        """Send data synchronously with proper error handling."""
-        if not self._socket:
-            raise RuntimeError("Socket not initialized")
-
-        try:
-            self._socket.setblocking(True)
-            self._socket.settimeout(5.0)  # 5 second timeout for sending
-            bytes_sent = self._socket.sendto(data, (self._host, self._port))
-            _LOGGER.debug(
-                "Sent %d bytes to %s:%d (socket %s)",
-                bytes_sent,
-                self._host,
-                self._port,
-                self._socket.getsockname(),
+    def _send_command(self, command: dict[str, Any]) -> None:
+        """Wrap a command in the K1 message envelope and send it."""
+        self._msg_id += 1
+        self._send(
+            json.dumps(
+                {
+                    "msgId": self._msg_id,
+                    "action": "appSend",
+                    "params": {
+                        "devTid": self._device_id,
+                        "ctrlKey": self._ctrl_key,
+                        "appTid": self._app_id,
+                        "data": command,
+                    },
+                }
             )
-        except Exception as ex:
-            _LOGGER.error("Error sending to %s:%d: %s", self._host, self._port, ex)
-            raise
-        finally:
-            self._socket.setblocking(False)
+        )
 
-    async def _async_receive_data(self) -> None:
-        """Receive data from the hub."""
-        consecutive_errors = 0
-        receive_attempts = 0
+    async def async_sync_device_status(self) -> None:
+        """Ask the hub to push the current state of every device."""
+        self._send_command(
+            {"cmdId": ElroCommands.SYN_DEVICE_STATUS, "device_status": ""}
+        )
 
-        while self._running:
-            receive_attempts += 1
-            if receive_attempts % 100 == 0:
-                _LOGGER.debug("Receive loop alive: %d attempts", receive_attempts)
+    async def async_sync_devices(self) -> None:
+        """Ask the hub for the type and status of every device."""
+        self._send_command(
+            {"cmdId": ElroCommands.GET_ALL_EQUIPMENT_STATUS, "device_status": ""}
+        )
 
-            try:
-                if not self._socket:
-                    _LOGGER.error("Socket is None during receive")
-                    break
+    async def async_get_device_names(self) -> None:
+        """Ask the hub for the device names stored in it."""
+        self._send_command({"cmdId": ElroCommands.GET_DEVICE_NAME, "device_ID": 0})
 
-                try:
-                    data, addr = await self._hass.async_add_executor_job(
-                        self._receive_with_timeout
-                    )
-                    consecutive_errors = 0
-                except socket.timeout:
-                    continue
-                except BlockingIOError:
-                    await asyncio.sleep(0.1)
-                    continue
-
-                _LOGGER.debug(
-                    "Raw data received (%d bytes): %s", len(data), data.hex()[:100]
-                )
-                self._last_data_received = datetime.now()
-                self._connection_issues = 0
-
-                # The K1 hub answers in plain UTF-8 JSON
-                try:
-                    reply = data.decode("utf-8").strip()
-                    # Logged in full: a device status reply runs well past the
-                    # first 100 characters, and the device list is the part worth
-                    # having when someone reports missing devices.
-                    _LOGGER.debug("Received message from %s: %s", addr, reply)
-
-                    if reply == "{ST_answer_OK}":
-                        _LOGGER.debug("Received connection acknowledgment")
-                    elif reply.startswith("{"):
-                        msg = json.loads(reply)
-
-                        if "params" in msg and "data" in msg["params"]:
-                            await self._async_handle_message(msg)
-                            await self._async_send_data_raw("APP_answer_OK")
-                        else:
-                            await self._async_handle_message(msg)
-                    else:
-                        _LOGGER.debug("Received non-JSON message: %s", reply)
-
-                except (UnicodeDecodeError, json.JSONDecodeError) as ex:
-                    _LOGGER.warning(
-                        "Failed to decode K1 message (%s, %d bytes): %s",
-                        type(ex).__name__,
-                        len(data),
-                        data.hex()[:60],
-                    )
-
-            except OSError as ex:
-                if ex.errno == 11:
-                    await asyncio.sleep(0.1)
-                    continue
-                else:
-                    consecutive_errors += 1
-                    _LOGGER.error(
-                        "Socket OS error (count: %d): %s", consecutive_errors, ex
-                    )
-                    if consecutive_errors >= 5:
-                        _LOGGER.error("Too many consecutive errors, reconnecting")
-                        await self._async_reconnect()
-                        consecutive_errors = 0
-                    else:
-                        await asyncio.sleep(1)
-            except Exception as ex:
-                consecutive_errors += 1
-                _LOGGER.error(
-                    "Error receiving data (count: %d): %s", consecutive_errors, ex
-                )
-                if consecutive_errors >= 5:
-                    _LOGGER.error("Too many consecutive errors, reconnecting")
-                    await self._async_reconnect()
-                    consecutive_errors = 0
-                else:
-                    await asyncio.sleep(1)
-
-    def _receive_with_timeout(self) -> tuple[bytes, tuple[str, int]]:
-        """Receive data with timeout handling."""
-        if not self._socket:
-            raise RuntimeError("Socket not initialized")
-
-        self._socket.settimeout(1.0)  # 1 second timeout
-        try:
-            return self._socket.recvfrom(4096)
-        except socket.timeout:
-            raise
-        except BlockingIOError as ex:
-            raise socket.timeout("No data available") from ex
-        finally:
-            self._socket.setblocking(False)
-
-    async def _async_handle_message(self, msg: dict[str, Any]) -> None:
-        """Handle a received K1 message: {"params": {"data": {...}}}."""
-        if "params" not in msg or "data" not in msg["params"]:
+    async def async_test_device_alarm(self, device_id: int) -> None:
+        """Sound the test alarm of one device."""
+        device = self._devices.get(device_id)
+        if device is None:
+            _LOGGER.error("Cannot test device %d: unknown device", device_id)
             return
 
-        data = msg["params"]["data"]
-        cmd_id = data.get("cmdId")
-        _LOGGER.debug("Handling K1 message with cmdId: %s", cmd_id)
+        self._send_command(
+            {
+                "cmdId": ElroCommands.EQUIPMENT_CONTROL,
+                "device_ID": device_id,
+                "device_status": (
+                    _TEST_PAYLOAD_FIRE_ALARM
+                    if device.device_type == ElroDeviceTypes.FIRE_ALARM
+                    else _TEST_PAYLOAD
+                ),
+            }
+        )
 
+    # -- receiving -----------------------------------------------------------
+
+    def handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        """Process one datagram. Never raises: this is the UDP receive callback."""
+        self._last_data_received = time.monotonic()
+        try:
+            reply = data.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            _LOGGER.warning(
+                "K1 <-- %s:%d %d byte(s) that are not UTF-8: %s",
+                addr[0],
+                addr[1],
+                len(data),
+                data[:60].hex(),
+            )
+            return
+
+        # Logged in full: a device status reply runs well past the first 100
+        # characters, and the device list is the part worth having when someone
+        # reports missing devices.
+        _LOGGER.debug("K1 <-- %s:%d %s", addr[0], addr[1], reply)
+
+        if reply == "{ST_answer_OK}":
+            # The answer to IOT_KEY?; it is not JSON despite the braces.
+            return
+        if not reply.startswith("{"):
+            return
+
+        try:
+            message = json.loads(reply)
+        except json.JSONDecodeError as ex:
+            _LOGGER.warning("K1 message from %s is not valid JSON (%s)", addr[0], ex)
+            return
+        try:
+            command = message["params"]["data"]
+        except (KeyError, TypeError):
+            # Valid JSON without a data block: nothing to act on or acknowledge.
+            return
+        if not isinstance(command, dict):
+            return
+
+        try:
+            self._handle_command(command)
+            # Every data message is acknowledged once it has been handled.
+            self._send("APP_answer_OK")
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Failed to handle K1 message: %s", reply)
+
+    def _handle_command(self, command: dict[str, Any]) -> None:
+        """Dispatch the data block of a K1 message on its cmdId."""
+        cmd_id = command.get("cmdId")
         if cmd_id == ElroCommands.DEVICE_STATUS_UPDATE:
-            await self._async_handle_device_status_update(data)
+            self._handle_device_status_update(command)
         elif cmd_id == ElroCommands.DEVICE_ALARM_TRIGGER:
-            await self._async_handle_device_alarm_trigger(data)
+            self._handle_device_alarm_trigger(command)
         elif cmd_id == ElroCommands.DEVICE_NAME_REPLY:
-            await self._async_handle_device_name_reply(data)
+            self._handle_device_name_reply(command)
 
-    async def _async_handle_device_status_update(self, data: dict[str, Any]) -> None:
-        """Handle K1 device status update."""
+    def _handle_device_status_update(self, data: dict[str, Any]) -> None:
+        """Handle a device status update (cmdId 19)."""
+        # The hub also sends records named "STATUES"; those are not devices.
         if data.get("device_name") == "STATUES":
             return
 
         device_id = data.get("device_ID")
-        if device_id is None:
+        if not isinstance(device_id, int):
             return
 
         device = self._get_or_create_device(device_id)
         device.device_type = data.get("device_name")
+        self._apply_status(device, str(data.get("device_status") or ""))
+        device.touch()
+        _LOGGER.debug("K1: Updated device %d: %s", device_id, device.state)
+        self._notify_device_update(device)
 
-        # Parse device status
-        device_status = data.get("device_status", "")
-        # Keep the raw bytes and the signal reading, the same two fields the
-        # K2 path already fills. The status is [signal][battery][state][value],
-        # one hex byte each. A hub that has not heard from a device fills the
-        # whole field with FF, so a signal of FF means no contact rather than a
-        # strong link and is reported as unknown.
-        device.raw_status = device_status or None
-        if len(device_status) >= 2:
+    @staticmethod
+    def _apply_status(device: ElroDevice, status: str) -> None:
+        """Decode a K1 status field onto the device.
+
+        The status is [signal][battery][state][value], one hex byte each. A hub
+        that has not heard from a device fills the whole field with FF, so a
+        signal of FF means no contact rather than a strong link and is reported
+        as unknown. The battery byte is passed on as it is: the battery sensor
+        already treats anything above 100 as unknown.
+        """
+        device.raw_status = status or None
+
+        if len(status) >= 2:
             try:
-                signal = int(device_status[0:2], 16)
-                device.signal_bars = None if signal == 0xFF else signal
+                signal = int(status[0:2], 16)
             except ValueError:
                 device.signal_bars = None
-        if len(device_status) >= 4:
-            # Battery level
-            try:
-                battery_level = int(device_status[2:4], 16)
-                device.battery_level = battery_level
-            except ValueError:
-                pass
+            else:
+                device.signal_bars = None if signal == _NO_READING else signal
 
-            # Device state
-            if len(device_status) >= 6:
-                status_code = (
-                    device_status[4:-2] if len(device_status) > 6 else device_status[4:]
-                )
-
-                if device.device_type == ElroDeviceTypes.DOOR_WINDOW_SENSOR:
-                    device.state = (
-                        DEVICE_STATE_CLOSED
-                        if status_code == "AA"
-                        else DEVICE_STATE_OPEN
-                    )
-                else:
-                    if status_code == "BB":
-                        device.state = DEVICE_STATE_ALARM
-                    elif status_code == "AA":
-                        device.state = DEVICE_STATE_NORMAL
-                    else:
-                        device.state = DEVICE_STATE_UNKNOWN
-
-        device.last_seen = datetime.now()
-        _LOGGER.debug("K1: Updated device %d: %s", device_id, device.state)
-        await self._async_notify_device_update(device)
-
-    async def _async_handle_device_alarm_trigger(self, data: dict[str, Any]) -> None:
-        """Handle K1 device alarm trigger."""
-        answer_content = data.get("answer_content", "")
-        if len(answer_content) >= 10:
-            try:
-                device_id = int(answer_content[6:10], 16)
-                device = self._get_or_create_device(device_id)
-                device.state = DEVICE_STATE_ALARM
-                device.last_seen = datetime.now()
-
-                _LOGGER.warning(
-                    "ALARM! Device ID %d (%s)", device_id, device.name or "Unknown"
-                )
-                await self._async_notify_device_update(device)
-            except ValueError:
-                pass
-
-    async def _async_handle_device_name_reply(self, data: dict[str, Any]) -> None:
-        """Handle K1 device name reply."""
-        answer_content = data.get("answer_content", "")
-        if answer_content == "NAME_OVER" or len(answer_content) < 36:
+        if len(status) < 4:
             return
-
         try:
-            device_id = int(answer_content[0:4], 16)
-            name_hex = answer_content[4:36]  # 32 hex chars
-
-            # Convert hex to ASCII name
-            name = self._hex_to_string(name_hex)
-            if name:
-                device = self._get_or_create_device(device_id)
-                device.name = name
-                device.last_seen = datetime.now()
-                _LOGGER.info("K1: Device %d name: %s", device_id, name)
-                await self._async_notify_device_update(device)
+            device.battery_level = int(status[2:4], 16)
         except ValueError:
             pass
 
-    def _hex_to_string(self, hex_input: str) -> str:
-        """Convert hex string to ASCII string (from original coder_utils)."""
+        if len(status) < 6:
+            return
+        # The state byte. On a longer field everything up to the trailing value
+        # byte counts, which for the usual 8 characters is the same thing.
+        state_code = status[4:-2] if len(status) > 6 else status[4:]
+        if device.device_type == ElroDeviceTypes.DOOR_WINDOW_SENSOR:
+            device.state = (
+                DEVICE_STATE_CLOSED
+                if state_code == _STATUS_NORMAL
+                else DEVICE_STATE_OPEN
+            )
+        elif state_code == _STATUS_ALARM:
+            device.state = DEVICE_STATE_ALARM
+        elif state_code == _STATUS_NORMAL:
+            device.state = DEVICE_STATE_NORMAL
+        else:
+            device.state = DEVICE_STATE_UNKNOWN
+
+    def _handle_device_alarm_trigger(self, data: dict[str, Any]) -> None:
+        """Handle an alarm trigger (cmdId 25).
+
+        The sub-device ID is the two bytes at offset 6 of answer_content.
+        """
+        answer_content = str(data.get("answer_content") or "")
+        if len(answer_content) < 10:
+            return
         try:
-            if len(hex_input) != 32:
-                return ""
-
-            byte_data = bytes.fromhex(hex_input)
-            name = "".join(chr(b) for b in byte_data if b != 0)
-            name = name.replace("@", "").replace("$", "")
-            return name
-        except Exception:
-            return ""
-
-    def _get_or_create_device(self, device_id: int) -> ElroDevice:
-        """Get existing device or create new one."""
-        if device_id not in self._devices:
-            self._devices[device_id] = ElroDevice(
-                device_id, self._device_id
-            )  # Pass hub device_id
-            _LOGGER.info("Created new device: %d", device_id)
-        return self._devices[device_id]
-
-    async def _async_notify_device_update(self, device: ElroDevice) -> None:
-        """Notify callbacks of device update."""
-        _LOGGER.debug(
-            "Notifying %d callbacks for device %d",
-            len(self._device_update_callbacks),
-            device.id,
-        )
-        for callback in self._device_update_callbacks:
-            try:
-                callback(device)
-            except Exception as ex:
-                _LOGGER.error("Error in device update callback: %s", ex)
-
-    def _construct_message(self, data: str) -> str:
-        """Construct a K1 message envelope around a command payload."""
-        self._msg_id += 1
-
-        return json.dumps(
-            {
-                "msgId": self._msg_id,
-                "action": "appSend",
-                "params": {
-                    "devTid": self._device_id,
-                    "ctrlKey": self._ctrl_key,
-                    "appTid": self._app_id,
-                    "data": json.loads(data),
-                },
-            }
-        )
-
-    async def async_sync_device_status(self) -> None:
-        """Sync device status."""
-        data = json.dumps(
-            {"cmdId": ElroCommands.SYN_DEVICE_STATUS, "device_status": ""}
-        )
-        msg = self._construct_message(data)
-        await self._async_send_data(msg)
-
-    async def async_sync_devices(self) -> None:
-        """Get all device status."""
-        data = json.dumps(
-            {"cmdId": ElroCommands.GET_ALL_EQUIPMENT_STATUS, "device_status": ""}
-        )
-        msg = self._construct_message(data)
-        await self._async_send_data(msg)
-
-    async def async_get_device_names(self) -> None:
-        """Get device names."""
-        data = json.dumps({"cmdId": ElroCommands.GET_DEVICE_NAME, "device_ID": 0})
-        msg = self._construct_message(data)
-        await self._async_send_data(msg)
-
-    async def async_test_device_alarm(self, device_id: int) -> None:
-        """Test device alarm."""
-        device = self._devices.get(device_id)
-        if not device:
+            device_id = int(answer_content[6:10], 16)
+        except ValueError:
             return
 
-        payload = "BB000000"
-        if device.device_type == ElroDeviceTypes.FIRE_ALARM:
-            payload = "17000000"
+        device = self._get_or_create_device(device_id)
+        device.state = DEVICE_STATE_ALARM
+        device.touch()
+        _LOGGER.warning("ALARM! Device ID %d (%s)", device_id, device.name or "Unknown")
+        self._notify_device_update(device)
 
-        data = json.dumps(
-            {
-                "cmdId": ElroCommands.EQUIPMENT_CONTROL,
-                "device_ID": device_id,
-                "device_status": payload,
-            }
-        )
-        msg = self._construct_message(data)
-        await self._async_send_data(msg)
+    def _handle_device_name_reply(self, data: dict[str, Any]) -> None:
+        """Handle a device name reply (cmdId 17).
 
-    async def _async_heartbeat(self) -> None:
-        """Heartbeat to maintain connection."""
-        while self._running:
-            try:
-                # Wait for 30 seconds but check running state every 5 seconds
-                for _ in range(6):  # 6 * 5 seconds = 30 seconds
-                    if not self._running:
-                        return  # type: ignore[unreachable]
-                    await asyncio.sleep(5)
+        answer_content is the sub-device ID (two bytes) followed by the name
+        (16 bytes), all hex; "NAME_OVER" ends the list.
+        """
+        answer_content = str(data.get("answer_content") or "")
+        if answer_content == "NAME_OVER" or len(answer_content) < 36:
+            return
+        try:
+            device_id = int(answer_content[0:4], 16)
+        except ValueError:
+            return
 
-                # Check if we received data recently
-                time_since_last_data = datetime.now() - self._last_data_received
-                if time_since_last_data > timedelta(minutes=2):  # 2 minute timeout
-                    # This is the line the K2 reports in the issue tracker keep
-                    # quoting, so it says which protocol is talking and what to
-                    # do about it: a K2 (SF50GA) hub answers nothing at all on
-                    # the K1 protocol.
-                    _LOGGER.warning(
-                        "No data received from the K1 hub at %s for %s, "
-                        "reconnecting (%d device(s) known). If this repeats and "
-                        "no devices appear, the hub may be a K2: remove it and "
-                        "add it again with the protocol set to K2",
-                        self._host,
-                        time_since_last_data,
-                        len(self._devices),
-                    )
-                    await self._async_reconnect()
-                else:
-                    _LOGGER.debug(
-                        "Data received %s ago, connection healthy", time_since_last_data
-                    )
+        name = _decode_name(answer_content[4:36])
+        if not name:
+            return
+        device = self._get_or_create_device(device_id)
+        device.name = name
+        device.touch()
+        _LOGGER.debug("K1: Device %d name: %s", device_id, name)
+        self._notify_device_update(device)
 
-                # Sync devices periodically to keep connection active
-                try:
-                    await self.async_sync_devices()
-                except Exception as ex:
-                    _LOGGER.error("Error in periodic sync: %s", ex)
 
-            except asyncio.CancelledError:
-                break
-            except Exception as ex:
-                _LOGGER.error("Error in heartbeat: %s", ex)
-                if self._running:
-                    # Wait 30 seconds before retry, but check running state every 5 seconds
-                    for _ in range(6):  # 6 * 5 seconds = 30 seconds
-                        if not self._running:
-                            return  # type: ignore[unreachable]
-                        await asyncio.sleep(5)
+def _decode_name(name_hex: str) -> str:
+    """Decode the 16-byte name field of a name reply.
+
+    The hub pads the name with NUL, "@" and "$", which are dropped.
+    """
+    try:
+        raw = bytes.fromhex(name_hex)
+    except ValueError:
+        return ""
+    return "".join(chr(byte) for byte in raw if byte != 0 and chr(byte) not in "@$")

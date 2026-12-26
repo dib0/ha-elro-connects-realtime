@@ -1,9 +1,6 @@
-"""Sensor platform for ELRO Connects Real-time"""
+"""Sensor platform for ELRO Connects Real-time."""
 
 from __future__ import annotations
-
-import logging
-from typing import Any
 
 from elro_connects_k2_protocol.models import DeviceCapability
 from homeassistant.components.sensor import (
@@ -16,18 +13,10 @@ from homeassistant.const import PERCENTAGE
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import (
-    ATTR_DEVICE_ID,
-    ATTR_DEVICE_TYPE,
-    ATTR_LAST_SEEN,
-    DATA_CREATED_UNIQUE_IDS,
-    DOMAIN,
-    PROTOCOL_K2,
-)
+from .const import PROTOCOL_K2
 from .device import ElroDevice
+from .entity import ElroEntity, async_setup_device_entities
 from .models import ElroHub
-
-_LOGGER = logging.getLogger(__name__)
 
 # Maps the device classes used by the protocol library's device profiles onto
 # Home Assistant sensor device classes.
@@ -44,162 +33,39 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up ELRO Connects sensor platform."""
-    entry_data = hass.data[DOMAIN][config_entry.entry_id]
-    hub: ElroHub = entry_data["hub"]
-    # Shared with the binary sensor platform and discarded when the entry
-    # unloads. It must not be module state: an ID recorded here for an entity
-    # Home Assistant then refused to add would suppress that entity for the rest
-    # of the process, which no reload could clear.
-    created: set[str] = entry_data[DATA_CREATED_UNIQUE_IDS]
-
-    entities = []
-
-    # Create sensors for existing devices
-    for device in hub.devices.values():
-        new_entities = _create_sensors_for_device(device, hub, created)
-        for entity in new_entities:
-            if entity.unique_id not in created:
-                entities.append(entity)
-                created.add(entity.unique_id)
-            else:
-                _LOGGER.debug("Skipping duplicate sensor entity: %s", entity.unique_id)
-
-    if entities:
-        async_add_entities(entities, True)
-        _LOGGER.info("Created %d sensor entities", len(entities))
-
-    # Set up callback for new devices
-    def _async_device_updated(device: ElroDevice) -> None:
-        """Handle device updates."""
-        # Only create entities for devices that have received status updates
-        if device.battery_level < 0 and not device.device_type:
-            return
-
-        new_entities = _create_sensors_for_device(device, hub, created)
-        entities_to_add = []
-
-        for entity in new_entities:
-            if entity.unique_id not in created:
-                entities_to_add.append(entity)
-                created.add(entity.unique_id)
-
-        if entities_to_add:
-            async_add_entities(entities_to_add, True)
-            _LOGGER.info(
-                "Added %d new sensor entities for device %d",
-                len(entities_to_add),
-                device.id,
-            )
-
-    hub.add_device_update_callback(_async_device_updated)
+    async_setup_device_entities(
+        hass, config_entry, async_add_entities, _create_sensors_for_device
+    )
 
 
 def _create_sensors_for_device(
     device: ElroDevice, hub: ElroHub, created: set[str]
 ) -> list[ElroConnectsSensor]:
-    """Create sensors for a device."""
+    """Return the sensors a device should have in its current state."""
     entities: list[ElroConnectsSensor] = []
 
-    # K2: battery and signal come from every device, measurements only from the
-    # ones whose profile in the protocol library declares them.
-    if device.protocol == PROTOCOL_K2:
-        entities.append(ElroConnectsBatterySensor(device, hub, created))
-        if device.signal_bars is not None:
-            entities.append(ElroConnectsSignalSensor(device, hub, created))
-        entities.extend(
-            ElroConnectsCapabilitySensor(device, hub, created, capability)
-            for capability in device.capabilities
-            if capability.entity_type == "sensor"
-        )
-        _LOGGER.debug(
-            "K2 device %d (%s, battery=%d%%): sensors %s",
-            device.id,
-            device.model_name,
-            device.battery_level,
-            [entity.unique_id for entity in entities],
-        )
-        return entities
-
-    # All devices get a battery sensor if they have battery info
-    if device.battery_level >= 0:
+    # Battery: every K2 device reports the byte. A K1 device only has one once
+    # its first status update has arrived.
+    if device.protocol == PROTOCOL_K2 or device.battery_level >= 0:
         entities.append(ElroConnectsBatterySensor(device, hub, created))
 
-    # A K1 reports the signal in the first status byte, so the same sensor
-    # applies here. It stays disabled by default, as it is on K2.
+    # Both hub generations report the signal in the first status byte. The
+    # sensor is disabled by default.
     if device.signal_bars is not None:
         entities.append(ElroConnectsSignalSensor(device, hub, created))
 
+    # K2 measurements, for the devices whose profile in the protocol library
+    # declares them. A K1 device has no capabilities, so this adds nothing.
+    entities.extend(
+        ElroConnectsCapabilitySensor(device, hub, created, capability)
+        for capability in device.capabilities
+        if capability.entity_type == "sensor"
+    )
     return entities
 
 
-class ElroConnectsSensor(SensorEntity):
+class ElroConnectsSensor(ElroEntity, SensorEntity):
     """Base class for ELRO Connects sensors."""
-
-    def __init__(self, device: ElroDevice, hub: ElroHub, created: set[str]) -> None:
-        """Initialize the sensor."""
-        self._device = device
-        self._hub = hub
-        self._created = created
-        self._device_id = device.id
-        self._attr_unique_id = f"{device.unique_id}_{self._sensor_type}"
-        self._attr_device_info = device.device_info
-
-    @property
-    def _sensor_type(self) -> str:
-        """Return the sensor type identifier."""
-        return "sensor"
-
-    @property
-    def name(self) -> str:
-        """Return the name of the sensor."""
-        device_name = self._device.name or f"Device {self._device.id}"
-        return f"{device_name} {self._sensor_name}"
-
-    @property
-    def _sensor_name(self) -> str:
-        """Return the sensor name suffix."""
-        return "Sensor"
-
-    @property
-    def available(self) -> bool:
-        """Return True if entity is available."""
-        return self._device.is_available
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Return additional state attributes."""
-        attrs = {
-            ATTR_DEVICE_ID: self._device.id,
-            ATTR_DEVICE_TYPE: self._device.device_type,
-        }
-
-        if self._device.last_seen:
-            attrs[ATTR_LAST_SEEN] = self._device.last_seen.isoformat()
-
-        return attrs
-
-    async def async_added_to_hass(self) -> None:
-        """When entity is added to hass."""
-        # Always register the callback when entity is added
-        self._hub.add_device_update_callback(self._async_device_updated)
-
-        # If device already exists, trigger an immediate update
-        if self._device.id in self._hub.devices:
-            self._device = self._hub.devices[self._device.id]
-            self.async_write_ha_state()
-
-    async def async_will_remove_from_hass(self) -> None:
-        """When entity is removed from hass."""
-        self._hub.remove_device_update_callback(self._async_device_updated)
-        # Untrack so the entity can be recreated if the device comes back.
-        if self.unique_id is not None:
-            self._created.discard(self.unique_id)
-
-    def _async_device_updated(self, device: ElroDevice) -> None:
-        """Handle device updates."""
-        if device.id == self._device.id:
-            self._device = device
-            self.async_write_ha_state()
 
 
 class ElroConnectsBatterySensor(ElroConnectsSensor):

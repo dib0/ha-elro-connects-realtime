@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import socket
+from contextlib import closing
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
@@ -38,6 +39,9 @@ _LOGGER = logging.getLogger(__name__)
 # ever stored in a config entry, so they live here rather than in const.py.
 CONF_SELECTED_HUB = "selected_hub"
 SELECT_MANUAL = "manual"
+
+# How long the manual form waits for a K1 hub to answer its opening query.
+K1_PROBE_TIMEOUT = 5.0
 
 STEP_MANUAL_DATA_SCHEMA = vol.Schema(
     {
@@ -72,35 +76,21 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     Also resolves the hub generation: with the protocol left on "auto" the hub
     is probed once here and the answer is stored in the entry, so setup does not
     have to repeat the probe on every restart.
+
+    Raises CannotConnect when a K1 hub cannot even be sent to.
     """
     protocol = data.get(CONF_PROTOCOL, PROTOCOL_AUTO)
     if protocol == PROTOCOL_AUTO:
         protocol = await async_detect_protocol(data[CONF_HOST], data[CONF_DEVICE_ID])
 
     if protocol == PROTOCOL_K1:
-        # The K2 handshake already ran (or the user picked K1); confirm the K1
-        # hub is reachable with the plain-text query it understands.
+        # The K2 handshake already ran (or the user picked K1); send the K1 hub
+        # the plain-text query it understands.
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(5.0)
-
-            test_message = f"IOT_KEY?{data[CONF_DEVICE_ID]}"
             await hass.async_add_executor_job(
-                sock.sendto,
-                test_message.encode("utf-8"),
-                (data[CONF_HOST], DEFAULT_PORT),
+                _probe_k1_hub, data[CONF_HOST], data[CONF_DEVICE_ID]
             )
-
-            # Try to receive response (basic connectivity test)
-            try:
-                await hass.async_add_executor_job(sock.recv, 1024)
-            except socket.timeout:
-                # Timeout is acceptable as we just want to test connectivity
-                pass
-            finally:
-                sock.close()
-
-        except Exception as ex:
+        except OSError as ex:
             _LOGGER.error("Error connecting to ELRO Connects hub: %s", ex)
             raise CannotConnect from ex
 
@@ -111,7 +101,24 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     }
 
 
-class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call-arg]
+def _probe_k1_hub(host: str, device_id: str) -> None:
+    """Send a K1 hub its opening query. Blocking; runs in the executor.
+
+    Raises OSError when the query cannot be sent at all: the host name does not
+    resolve, or there is no route to it. A hub that does not answer within the
+    timeout is accepted all the same, as it always has been; waiting for the
+    answer only lets a hub that does answer return at once.
+    """
+    with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as sock:
+        sock.settimeout(K1_PROBE_TIMEOUT)
+        sock.sendto(f"IOT_KEY?{device_id}".encode("utf-8"), (host, DEFAULT_PORT))
+        try:
+            sock.recv(1024)
+        except TimeoutError:
+            pass
+
+
+class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for ELRO Connects Real-time."""
 
     VERSION = 1
@@ -130,14 +137,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call
 
         Home Assistant calls this from the event loop and it does no I/O, so the
         usual @callback decorator would only be documentation - and it types as
-        untyped in a lint environment without Home Assistant installed, which is
-        what CI runs.
+        untyped in a lint environment without Home Assistant installed, which
+        mypy is configured to reject.
         """
         return OptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Scan the network for hubs and offer what was found.
 
         Only a K2 answers the discovery broadcast, so a household with a K1 hub
@@ -183,7 +190,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call
 
     async def async_step_pick_hub(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Configure the hub picked from the discovery list."""
         if user_input is None:
             return self._async_show_pick_hub_form()
@@ -214,7 +221,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call
             },
         )
 
-    def _async_show_pick_hub_form(self) -> FlowResult:
+    def _async_show_pick_hub_form(self) -> ConfigFlowResult:
         """Show the discovered hubs, with manual entry as the way past them."""
         options = [
             selector.SelectOptionDict(
@@ -245,7 +252,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call
 
     async def async_step_manual(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Set up a hub from details typed in by hand.
 
         The only route to a K1 hub, and the fallback whenever discovery comes up
@@ -254,20 +261,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            # Checked before the hub is probed: detection binds UDP port 1025,
+            # and when this hub is already configured as a K2 that is the port
+            # its live session is listening on.
+            await self.async_set_unique_id(user_input[CONF_DEVICE_ID])
+            self._abort_if_unique_id_configured()
+
             try:
                 info = await validate_input(self.hass, user_input)
             except CannotConnect:
                 errors["base"] = "cannot_connect"
-            except InvalidAuth:
-                errors["base"] = "invalid_auth"
             except Exception:  # pylint: disable=broad-except
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
             else:
-                # Check if already configured
-                await self.async_set_unique_id(user_input[CONF_DEVICE_ID])
-                self._abort_if_unique_id_configured()
-
                 return self.async_create_entry(
                     title=info["title"],
                     data={**user_input, CONF_PROTOCOL: info[CONF_PROTOCOL]},
@@ -277,10 +284,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore[call
             step_id="manual",
             data_schema=STEP_MANUAL_DATA_SCHEMA,
             errors=errors,
-            description_placeholders={
-                "device_id_example": "ST_dc4f224febfd",
-                "host_example": "192.168.1.100",
-            },
         )
 
 
@@ -294,7 +297,7 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Manage the options."""
         if user_input is not None:
             return self.async_create_entry(data=user_input)
@@ -318,7 +321,3 @@ class OptionsFlow(config_entries.OptionsFlow):
 
 class CannotConnect(HomeAssistantError):
     """Error to indicate we cannot connect."""
-
-
-class InvalidAuth(HomeAssistantError):
-    """Error to indicate there is invalid auth."""

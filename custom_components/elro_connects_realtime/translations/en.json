@@ -32,7 +32,6 @@
     },
     "error": {
       "cannot_connect": "Failed to connect to the ELRO Connects hub. Please verify the IP address and ensure the hub is powered on and connected to your network.",
-      "invalid_auth": "Invalid authentication credentials.",
       "unknown": "Unexpected error occurred during setup."
     },
     "abort": {
