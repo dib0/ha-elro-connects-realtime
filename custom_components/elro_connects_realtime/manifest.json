@@ -2,6 +2,9 @@
   "domain": "elro_connects_realtime",
   "name": "ELRO Connects Real-time",
   "after_dependencies": [],
+  "categories": [
+    "security_safety.smoke_co_alarms"
+  ],
   "codeowners": [
     "@dib0"
   ],
