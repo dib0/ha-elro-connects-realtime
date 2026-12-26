@@ -45,7 +45,7 @@ class ElroEntity(Entity):
         self._created = created
         self.elro_unique_id = f"{device.unique_id}_{self._sensor_type}"
         self._attr_unique_id = self.elro_unique_id
-        self._attr_device_info = device.device_info
+        self._attr_device_info = device.device_info(hub.registry_device_id)
 
     @property
     def _sensor_type(self) -> str:

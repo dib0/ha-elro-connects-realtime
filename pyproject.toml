@@ -82,5 +82,5 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "--cov=custom_components/elro_connects_realtime --cov-report=term-missing"
+addopts = "--cov=custom_components/elro_connects_realtime --cov-report=term-missing --cov-fail-under=90"
 asyncio_mode = "auto"

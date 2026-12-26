@@ -8,37 +8,22 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from elro_connects_k2_protocol.models import AlarmState, SubDevice, UpdateSource
-from elro_connects_k2_protocol.parser import parse_status_record
+from elro_connects_k2_protocol.models import AlarmState, UpdateSource
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 import custom_components.elro_connects_realtime as integration
-from custom_components.elro_connects_realtime import k2_hub
 from custom_components.elro_connects_realtime.const import DOMAIN
 from custom_components.elro_connects_realtime.hub import ElroConnectsHub
 
-from .conftest import HUB_ID, FakeK1Hub
+from .conftest import HUB_ID, FakeGateway, FakeK1Hub
+from .conftest import entry_for as _entry
+from .conftest import registry_device
+from .conftest import state_of as _state
 
 SERVICES = ("test_alarm", "sync_devices", "get_device_names", "remove_stale_devices")
-
-
-def _state(hass: HomeAssistant, entity_id: str) -> str:
-    state = hass.states.get(entity_id)
-    assert state is not None, f"{entity_id} does not exist"
-    return state.state
-
-
-def _entry(protocol: str, hub_id: str = HUB_ID) -> MockConfigEntry:
-    return MockConfigEntry(
-        domain=DOMAIN,
-        unique_id=hub_id,
-        data={"host": "127.0.0.1", "device_id": hub_id, "protocol": protocol},
-    )
 
 
 @pytest.fixture
@@ -78,7 +63,7 @@ async def test_k1_entry_lifecycle(hass: HomeAssistant, fake_k1_hub: FakeK1Hub) -
     assert signal is not None and signal.disabled
 
     # The hub device no longer carries the made-up firmware version.
-    hub_device = dr.async_get(hass).async_get_device({(DOMAIN, HUB_ID)})
+    hub_device = registry_device(hass, entry.entry_id, HUB_ID)
     assert hub_device is not None and hub_device.sw_version is None
 
     # A pushed alarm reaches the entity without a poll.
@@ -123,9 +108,7 @@ async def test_k1_services(hass: HomeAssistant, fake_k1_hub: FakeK1Hub) -> None:
     assert tests_sent() == [1, 2]
 
     # By device, the other thing a target can hold.
-    device = dr.async_get(hass).async_get_device(
-        {(DOMAIN, f"elro_realtime_{HUB_ID}_1")}
-    )
+    device = registry_device(hass, entry.entry_id, f"elro_realtime_{HUB_ID}_1")
     assert device is not None
     await call("test_alarm", {"device_id": [device.id]})
     assert tests_sent() == [1, 2, 1]
@@ -168,75 +151,6 @@ async def test_failed_setup_stops_the_hub(
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-
-
-class FakeGateway:
-    """Stands in for the protocol library's K2Gateway."""
-
-    instances: list[FakeGateway] = []
-
-    def __init__(self, ip: str, device_name: str) -> None:
-        self.sync_result: dict[int, SubDevice] = {}
-        for record in ("010003405FAA00", "020101305FAA00"):
-            device = parse_status_record(record)
-            assert device is not None
-            self.sync_result[device.sub_id] = device
-        self.callbacks: list[Any] = []
-        self.activations = 0
-        self.max_concurrent_activations = 0
-        self._activating = 0
-        self.actions: list[tuple[int, str]] = []
-        self.connected = False
-        FakeGateway.instances.append(self)
-
-    async def connect(self) -> None:
-        self.connected = True
-
-    async def disconnect(self) -> None:
-        self.connected = False
-
-    async def activate(self) -> bool:
-        self.activations += 1
-        self._activating += 1
-        self.max_concurrent_activations = max(
-            self.max_concurrent_activations, self._activating
-        )
-        await asyncio.sleep(0.02)
-        self._activating -= 1
-        return True
-
-    async def sync_devices(self) -> dict[int, SubDevice]:
-        await asyncio.sleep(0.02)
-        return dict(self.sync_result)
-
-    async def sync_device_names(self) -> dict[int, str]:
-        return {1: "Hallway"}
-
-    def add_update_callback(self, callback: Any) -> None:
-        self.callbacks.append(callback)
-
-    def remove_update_callback(self, callback: Any) -> None:
-        self.callbacks.remove(callback)
-
-    @property
-    def devices(self) -> dict[int, SubDevice]:
-        return dict(self.sync_result)
-
-    def send_device_action(self, sub_id: int, action: str) -> None:
-        self.actions.append((sub_id, action))
-
-    def _on_message(self, obj: dict[str, Any], source_ip: str) -> None:
-        """The library's routing; nothing to do in the fake."""
-
-    def _send(self, message: str) -> None:
-        """The library's send path; nothing to do in the fake."""
-
-
-@pytest.fixture
-def fake_gateway(monkeypatch: pytest.MonkeyPatch) -> type[FakeGateway]:
-    FakeGateway.instances = []
-    monkeypatch.setattr(k2_hub, "K2Gateway", FakeGateway)
-    return FakeGateway
 
 
 async def test_k2_entry_lifecycle(

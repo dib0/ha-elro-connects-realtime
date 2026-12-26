@@ -28,6 +28,9 @@ class ElroHub(ABC):
         self._device_id = device_id
         self._devices: dict[int, ElroDevice] = {}
         self._device_update_callbacks: list[DeviceUpdateCallback] = []
+        # Device registry ID of the hub's own device, set by async_setup_entry.
+        # The entities name it as the parent of their sub-device.
+        self.registry_device_id: str | None = None
 
     @property
     def devices(self) -> dict[int, ElroDevice]:

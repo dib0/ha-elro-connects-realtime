@@ -7,13 +7,8 @@ from typing import TYPE_CHECKING
 
 from homeassistant.helpers.device_registry import DeviceInfo
 
-from .const import (
-    DEVICE_STATE_UNKNOWN,
-    DOMAIN,
-    PROTOCOL_K1,
-    SUBDEVICE_PREFIX,
-    ElroDeviceTypes,
-)
+from .compat import sub_device_info
+from .const import DEVICE_STATE_UNKNOWN, PROTOCOL_K1, SUBDEVICE_PREFIX, ElroDeviceTypes
 
 if TYPE_CHECKING:
     from elro_connects_k2_protocol.models import DeviceCapability
@@ -101,15 +96,18 @@ class ElroDevice:
             return False
         return datetime.now(timezone.utc) - self.last_seen < AVAILABILITY_WINDOW
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return device information for the device registry."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.unique_id)},
+    def device_info(self, hub_registry_id: str | None = None) -> DeviceInfo:
+        """Return device information for the device registry.
+
+        ``hub_registry_id`` is the registry ID of the hub's own device, which is
+        how newer Home Assistant versions want the parent named; see compat.py.
+        """
+        return sub_device_info(
+            identifier=self.unique_id,
             name=self.name or f"ELRO Device {self.id}",
-            manufacturer="ELRO",
             model=self._model_name(),
-            via_device=(DOMAIN, self._hub_device_id),
+            hub_identifier=self._hub_device_id,
+            hub_registry_id=hub_registry_id,
         )
 
     def _model_name(self) -> str:

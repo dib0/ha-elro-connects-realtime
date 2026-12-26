@@ -23,6 +23,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .compat import device_config_entry_ids, remove_device_from_entry
 from .const import (
     CONF_DEBUG_LOGGING,
     CONF_DEVICE_ID,
@@ -181,7 +182,7 @@ def _async_migrate_registry_ids(hass: HomeAssistant, entry: ConfigEntry) -> None
         # A device shared with another entry is one of the collisions this fix
         # exists for. Renaming it would take it away from the other hub, so it
         # is left behind and a correctly scoped device is created instead.
-        if len(device_entry.config_entries) > 1:
+        if len(device_config_entry_ids(device_entry)) > 1:
             continue
         new_identifiers = set()
         changed = False
@@ -300,7 +301,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # The hub's own registry device. It has to exist before any entity
     # registers, because every sub-device points at it through via_device.
-    dr.async_get(hass).async_get_or_create(
+    hub_device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, hub_id)},
         name=f"ELRO Connects Hub ({hub_id})",
@@ -320,6 +321,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # passed on. They never were, so every hub that works today works with
         # the defaults, and starting to send a stored value could break one.
         hub = ElroConnectsHub(host=host, device_id=hub_id)
+
+    hub.registry_device_id = hub_device.id
 
     coordinator = ElroConnectsCoordinator(hass, entry, hub)
 
@@ -410,13 +413,15 @@ def _async_resolve_registry_device(
     if registry_device_id is None:
         return None
     device_entry = dr.async_get(hass).async_get(registry_device_id)
-    if device_entry is None:
+    # isinstance rather than "is None": newer Home Assistant versions can also
+    # return a child device here, which is never one of ours.
+    if not isinstance(device_entry, dr.DeviceEntry):
         return None
     sub_id = _subdevice_id_from_identifiers(device_entry)
     if sub_id is None:
         return None
     hubs = _async_loaded_hubs(hass)
-    for entry_id in device_entry.config_entries:
+    for entry_id in device_config_entry_ids(device_entry):
         if (hub := hubs.get(entry_id)) is not None and sub_id in hub.devices:
             return hub, sub_id
     return None
@@ -529,12 +534,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                     device_entry.name_by_user or device_entry.name,
                     sub_id,
                 )
-                # Unlinks the config entry and deletes the device once it is the
-                # last entry referencing it, so a device shared with a second
-                # hub entry survives.
-                device_registry.async_update_device(
-                    device_entry.id, remove_config_entry_id=entry_id
-                )
+                remove_device_from_entry(device_registry, device_entry, entry_id)
                 removed_devices += 1
 
             for entity_entry in er.async_entries_for_config_entry(
@@ -552,7 +552,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 )
                 sub_id = (
                     _subdevice_id_from_identifiers(entity_device)
-                    if entity_device
+                    if isinstance(entity_device, dr.DeviceEntry)
                     else None
                 )
                 # Entities of a removed device went with it above.
