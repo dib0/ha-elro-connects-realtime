@@ -40,7 +40,19 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    name: Tests
+    name: Tests (Home Assistant ${{ matrix.homeassistant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Home Assistant and the newest one the test
+          # harness supports: the device registry calls differ between them.
+          - homeassistant: "2025.8"
+            python: "3.13"
+            requirements: requirements_dev.txt
+          - homeassistant: "2026.10"
+            python: "3.14"
+            requirements: requirements_latest.txt
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -48,12 +60,17 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: ${{ matrix.python }}
 
+      # Installed twice: the second pass applies the version constraints that
+      # ship inside the Home Assistant package, which the test harness's own
+      # dependencies otherwise drift away from.
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements_dev.txt
+          pip install -r ${{ matrix.requirements }}
+          pip install -r ${{ matrix.requirements }} \
+            -c "$(python -c 'import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')"
 
       - name: Run pytest
         run: pytest

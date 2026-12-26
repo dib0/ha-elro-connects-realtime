@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+from unittest.mock import patch
 
 import pytest
 
@@ -166,7 +168,14 @@ async def test_stop_is_clean_and_sending_after_it_fails(
 
 async def test_start_failure_leaves_nothing_running(socket_enabled: None) -> None:
     hub = ElroConnectsHub("no-such-host.invalid", HUB_ID)
-    with pytest.raises(OSError):
+    with (
+        patch.object(
+            asyncio.get_running_loop(),
+            "getaddrinfo",
+            side_effect=socket.gaierror("no such host"),
+        ),
+        pytest.raises(OSError),
+    ):
         await hub.async_start()
     assert hub._watchdog_task is None and hub._transport is None
 

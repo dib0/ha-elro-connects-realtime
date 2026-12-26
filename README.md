@@ -489,8 +489,11 @@ own environment.
    isort --check-only custom_components/ elro_test_tool.py tests/
    mypy custom_components/ elro_test_tool.py
    ```
-   The tests in `tests/` need no hardware: they run the integration against a fake K1 hub
-   on a loopback UDP port and a fake K2 gateway.
+   The tests in `tests/` need no hardware: they run the integration against fake K1 and
+   K2 hubs on loopback UDP ports. `pytest` fails below 90 % coverage.
+7. CI also runs the tests against a newer Home Assistant (`requirements_latest.txt`,
+   Python 3.14.2 or newer), because the device registry API differs between the two;
+   `compat.py` in the integration bridges them.
    The lint pins in `requirements_dev.txt` match `.github/workflows/ci.yml`; keep them in
    sync so local runs and CI agree.
 
