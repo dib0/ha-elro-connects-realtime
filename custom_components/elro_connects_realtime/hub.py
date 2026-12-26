@@ -26,8 +26,13 @@ from .const import (
     DEVICE_STATE_CLOSED,
     DEVICE_STATE_NORMAL,
     DEVICE_STATE_OPEN,
+    DEVICE_STATE_TEST_ALARM,
     DEVICE_STATE_UNKNOWN,
+    K1_ALARM_TYPES,
     PROTOCOL_K1,
+    STATE_CODE_NORMAL,
+    STATE_CODES_ALARM,
+    STATE_CODES_TEST,
     ElroCommands,
     ElroDeviceTypes,
 )
@@ -56,10 +61,10 @@ _REQUEST_SETTLE_SECONDS = 1.0
 # Test alarm payloads for EQUIPMENT_CONTROL. Fire alarms use a different one.
 _TEST_PAYLOAD = "BB000000"
 _TEST_PAYLOAD_FIRE_ALARM = "17000000"
+# Silences a sounding alarm. From jbouwh/lib-elro-connects (elro/k1/command.py,
+# SILENCE_ALARM); not confirmed on hardware by this integration.
+_SILENCE_PAYLOAD = "00000000"
 
-# Status byte values shared by all K1 device types.
-_STATUS_NORMAL = "AA"
-_STATUS_ALARM = "BB"
 # The hub fills the status of a device it has not heard from with FF.
 _NO_READING = 0xFF
 
@@ -95,6 +100,8 @@ class ElroConnectsHub(ElroHub):
     ) -> None:
         """Initialize the hub."""
         super().__init__(host, device_id)
+        # Type codes already warned about; see _warn_unknown_type.
+        self._unknown_types: set[str] = set()
         self._port = port
         self._ctrl_key = ctrl_key
         self._app_id = app_id
@@ -323,11 +330,34 @@ class ElroConnectsHub(ElroHub):
                 "device_ID": device_id,
                 "device_status": (
                     _TEST_PAYLOAD_FIRE_ALARM
-                    if device.device_type == ElroDeviceTypes.FIRE_ALARM
+                    if device.k1_type == ElroDeviceTypes.FIRE_ALARM
                     else _TEST_PAYLOAD
                 ),
             }
         )
+
+    async def async_silence_device_alarm(self, device_id: int) -> None:
+        """Silence the sounding alarm of one device."""
+        device = self._devices.get(device_id)
+        if device is None:
+            _LOGGER.error("Cannot silence device %d: unknown device", device_id)
+            return
+        if not device.supports_silence:
+            _LOGGER.warning(
+                "Device %d (type %s) has no alarm to silence",
+                device_id,
+                device.device_type,
+            )
+            return
+
+        self._send_command(
+            {
+                "cmdId": ElroCommands.EQUIPMENT_CONTROL,
+                "device_ID": device_id,
+                "device_status": _SILENCE_PAYLOAD,
+            }
+        )
+        _LOGGER.info("Sent silence to device %d", device_id)
 
     # -- receiving -----------------------------------------------------------
 
@@ -399,6 +429,8 @@ class ElroConnectsHub(ElroHub):
 
         device = self._get_or_create_device(device_id)
         device.device_type = data.get("device_name")
+        if device.device_type and device.k1_type is None:
+            self._warn_unknown_type(device)
         self._apply_status(device, str(data.get("device_status") or ""))
         device.touch()
         _LOGGER.debug("K1: Updated device %d: %s", device_id, device.state)
@@ -411,8 +443,12 @@ class ElroConnectsHub(ElroHub):
         The status is [signal][battery][state][value], one hex byte each. A hub
         that has not heard from a device fills the whole field with FF, so a
         signal of FF means no contact rather than a strong link and is reported
-        as unknown. The battery byte is passed on as it is: the battery sensor
-        already treats anything above 100 as unknown.
+        as unknown. The battery byte goes to the device as it is: anything above
+        100 is passed on, and the battery sensor reports that as unknown.
+
+        Of the state byte only normal, alarm and test are told apart. A fault,
+        a low battery and a silenced alarm are all reported as unknown; the
+        byte itself is in the state_code attribute of the alarm entity.
         """
         device.raw_status = status or None
 
@@ -427,7 +463,7 @@ class ElroConnectsHub(ElroHub):
         if len(status) < 4:
             return
         try:
-            device.battery_level = int(status[2:4], 16)
+            device.report_battery(int(status[2:4], 16))
         except ValueError:
             pass
 
@@ -435,24 +471,47 @@ class ElroConnectsHub(ElroHub):
             return
         # The state byte. On a longer field everything up to the trailing value
         # byte counts, which for the usual 8 characters is the same thing.
-        state_code = status[4:-2] if len(status) > 6 else status[4:]
-        if device.device_type == ElroDeviceTypes.DOOR_WINDOW_SENSOR:
+        state_code = (status[4:-2] if len(status) > 6 else status[4:]).upper()
+        device_type = device.k1_type
+        if device_type == ElroDeviceTypes.DOOR_WINDOW_SENSOR:
             device.state = (
                 DEVICE_STATE_CLOSED
-                if state_code == _STATUS_NORMAL
+                if state_code == STATE_CODE_NORMAL
                 else DEVICE_STATE_OPEN
             )
-        elif state_code == _STATUS_ALARM:
+        elif device_type is not None and device_type not in K1_ALARM_TYPES:
+            # A temperature sensor: what its status bytes mean is not known.
+            device.state = DEVICE_STATE_UNKNOWN
+        elif state_code in STATE_CODES_ALARM:
             device.state = DEVICE_STATE_ALARM
-        elif state_code == _STATUS_NORMAL:
+        elif state_code in STATE_CODES_TEST:
+            device.state = DEVICE_STATE_TEST_ALARM
+        elif state_code == STATE_CODE_NORMAL:
             device.state = DEVICE_STATE_NORMAL
         else:
             device.state = DEVICE_STATE_UNKNOWN
 
+    def _warn_unknown_type(self, device: ElroDevice) -> None:
+        """Log, once per type code, that a device has a type nobody knows."""
+        code = str(device.device_type)
+        if code in self._unknown_types:
+            return
+        self._unknown_types.add(code)
+        _LOGGER.warning(
+            "K1 device %d reports type code %s, which this integration does not "
+            "know: it gets no alarm entity. Please report the code and what the "
+            "device is at https://github.com/dib0/ha-elro-connects-realtime/issues",
+            device.id,
+            code,
+        )
+
     def _handle_device_alarm_trigger(self, data: dict[str, Any]) -> None:
         """Handle an alarm trigger (cmdId 25).
 
-        The sub-device ID is the two bytes at offset 6 of answer_content.
+        The sub-device ID is the two bytes at offset 6 of answer_content. The
+        rest of the payload is not decoded: whether it tells a test from a real
+        alarm, as the K2's alarm frame does, has not been established, so every
+        trigger counts as an alarm. The payload goes out with the alarm event.
         """
         answer_content = str(data.get("answer_content") or "")
         if len(answer_content) < 10:
@@ -467,6 +526,7 @@ class ElroConnectsHub(ElroHub):
         device.touch()
         _LOGGER.warning("ALARM! Device ID %d (%s)", device_id, device.name or "Unknown")
         self._notify_device_update(device)
+        self._notify_alarm(device, None, answer_content)
 
     def _handle_device_name_reply(self, data: dict[str, Any]) -> None:
         """Handle a device name reply (cmdId 17).

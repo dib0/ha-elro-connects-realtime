@@ -11,6 +11,7 @@ from .device import ElroDevice
 _LOGGER = logging.getLogger(__name__)
 
 DeviceUpdateCallback = Callable[[ElroDevice], None]
+AlarmCallback = Callable[[ElroDevice, "str | None", str], None]
 
 
 class ElroHub(ABC):
@@ -28,6 +29,7 @@ class ElroHub(ABC):
         self._device_id = device_id
         self._devices: dict[int, ElroDevice] = {}
         self._device_update_callbacks: list[DeviceUpdateCallback] = []
+        self._alarm_callbacks: list[AlarmCallback] = []
         # Device registry ID of the hub's own device, set by async_setup_entry.
         # The entities name it as the parent of their sub-device.
         self.registry_device_id: str | None = None
@@ -61,6 +63,27 @@ class ElroHub(ABC):
     @abstractmethod
     async def async_test_device_alarm(self, device_id: int) -> None:
         """Sound the test alarm of one device."""
+
+    @abstractmethod
+    async def async_silence_device_alarm(self, device_id: int) -> None:
+        """Silence the sounding alarm of one device."""
+
+    def add_alarm_callback(self, callback: AlarmCallback) -> None:
+        """Call ``callback`` for every alarm frame the hub sends.
+
+        It receives the device, the state byte of the frame (None where the
+        frame is not known to carry one) and the frame's payload as sent.
+        """
+        if callback not in self._alarm_callbacks:
+            self._alarm_callbacks.append(callback)
+
+    def _notify_alarm(self, device: ElroDevice, code: str | None, payload: str) -> None:
+        """Tell every alarm listener about an alarm frame."""
+        for callback in tuple(self._alarm_callbacks):
+            try:
+                callback(device, code, payload)
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.exception("Alarm callback failed for device %d", device.id)
 
     def add_device_update_callback(self, callback: DeviceUpdateCallback) -> None:
         """Call ``callback`` with the device whenever one changes."""

@@ -19,7 +19,12 @@ from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
 from elro_connects_k2_protocol.gateway import K2Gateway
-from elro_connects_k2_protocol.models import AlarmState, SubDevice, UpdateSource
+from elro_connects_k2_protocol.models import (
+    AlarmState,
+    DeviceCapability,
+    SubDevice,
+    UpdateSource,
+)
 from elro_connects_k2_protocol.protocol import UDP_PORT, decrypt_message
 
 from .const import (
@@ -27,9 +32,13 @@ from .const import (
     DEVICE_STATE_CLOSED,
     DEVICE_STATE_NORMAL,
     DEVICE_STATE_OPEN,
+    DEVICE_STATE_TEST_ALARM,
     DEVICE_STATE_UNKNOWN,
     K2_KEEPALIVE_SECONDS,
     PROTOCOL_K2,
+    STATE_CODES_ALARM,
+    STATE_CODES_SILENCED,
+    STATE_CODES_TEST,
 )
 from .device import ElroDevice
 from .models import ElroHub
@@ -37,20 +46,31 @@ from .models import ElroHub
 _LOGGER = logging.getLogger(__name__)
 
 # Alarm states that mean "this sensor is reporting its hazard/open condition".
-# ALERT ("BB") is the test/alert state: the detector really is sounding, so it
-# is reported as triggered just like a genuine alarm. OPEN and OPEN_VARIANT are
-# the alternate open encodings used by GS320 series contact sensors.
-_TRIGGERED_STATES = frozenset(
-    {
+# ElroDevice.alarm_state holds the name of a library AlarmState, or one of the
+# names below where this integration reads the state byte itself.
+#
+# The library knows AA, 55, 50, BB and 11. A detector also reports 19 for real
+# smoke, 17 for a press on its test button and 1B once silenced (GitHub issue
+# #8), all of which the library hands over as UNKNOWN. And its ALERT (BB) is
+# what a heat or CO alarm sends for a test press, so that is named TEST as well.
+ALARM_STATE_TEST = "TEST"
+
+# The names that turn a binary sensor on. OPEN and OPEN_VARIANT are the
+# alternate open encodings used by GS320 series contact sensors. ALERT is in
+# the set for those contact sensors only: on a detector it has become TEST.
+TRIGGERED_ALARM_STATES = frozenset(
+    state.name
+    for state in (
         AlarmState.ALARM,
         AlarmState.ALERT,
         AlarmState.OPEN,
         AlarmState.OPEN_VARIANT,
-    }
+    )
 )
 
-# Same set as names, for the entity platforms which read ElroDevice.alarm_state.
-TRIGGERED_ALARM_STATES = frozenset(state.name for state in _TRIGGERED_STATES)
+# Capabilities whose binary sensor is not a hazard: a contact sensor, and the
+# two a thermostat reports, which repurposes the state byte altogether.
+_NOT_A_HAZARD = frozenset({"door", "valve", "window"})
 
 # The hub announces a sounding detector with a frame of its own rather than a
 # status push, and that frame carries no CMD_CODE at all - only a deviceID (a
@@ -271,24 +291,42 @@ class ElroK2Hub(ElroHub):
 
     async def async_test_device_alarm(self, device_id: int) -> None:
         """Trigger the test alarm on a device (CMD_CODE 1)."""
+        await self._async_device_action(device_id, "alarm test")
+
+    async def async_silence_device_alarm(self, device_id: int) -> None:
+        """Silence the sounding alarm of a device (CMD_CODE 1).
+
+        The payload is the one the vendor app sends from a detector's detail
+        screen, taken from the device profile in the protocol library. It has
+        not been confirmed on hardware by this integration.
+        """
+        await self._async_device_action(device_id, "silence")
+
+    async def _async_device_action(self, device_id: int, what: str) -> None:
+        """Send a device its test or its silence payload, if it has one."""
         sub_device = self._gateway.devices.get(device_id)
         if sub_device is None:
-            _LOGGER.error("Cannot test device %d: unknown device", device_id)
+            _LOGGER.error(
+                "Cannot send %s to device %d: unknown device", what, device_id
+            )
             return
 
-        action = sub_device.profile.test_action
+        profile = sub_device.profile
+        action = profile.mute_action if what == "silence" else profile.test_action
         if action is None:
             _LOGGER.warning(
-                "Device %d (%s) does not support an alarm test",
+                "Device %d (%s) does not support %s%s",
                 device_id,
-                sub_device.profile.name,
+                profile.name,
+                "an " if what[0] in "aeiou" else "",
+                what,
             )
             return
 
         async with self._sync_lock:
             await self._async_activate()
             self._gateway.send_device_action(device_id, action)
-        _LOGGER.info("Sent alarm test to device %d (payload %s)", device_id, action)
+        _LOGGER.info("Sent %s to device %d (payload %s)", what, device_id, action)
 
     async def _async_keepalive(self) -> None:
         """Re-activate the session so the hub keeps accepting commands.
@@ -497,31 +535,37 @@ class ElroK2Hub(ElroHub):
             )
             return
 
-        device.alarm_state = notification.alarm_state.name
-        device.battery_level = notification.battery_pct
+        device.alarm_state = _alarm_state_name(
+            notification.alarm_state, notification.state_code, device.capabilities
+        )
+        device.last_alarm_code = notification.state_code
+        device.report_battery(notification.battery_pct)
         device.signal_bars = notification.signal_bars
         device.state = _map_state(
-            notification.alarm_state,
+            device.alarm_state,
             {capability.key for capability in device.capabilities},
             device.valve_open,
         )
         device.touch()
 
-        if notification.alarm_state in _TRIGGERED_STATES:
+        if device.alarm_state in TRIGGERED_ALARM_STATES:
             _LOGGER.warning(
-                "ALARM! K2 device %d (%s) reports %s",
+                "ALARM! K2 device %d (%s) reports %s (state byte %s)",
                 notification.sub_id,
                 device.name or "unknown",
-                notification.alarm_state.name,
+                device.alarm_state,
+                notification.state_code,
             )
         else:
             _LOGGER.info(
-                "K2 alarm frame for device %d (%s): %s",
+                "K2 alarm frame for device %d (%s): %s (state byte %s)",
                 notification.sub_id,
                 device.name or "unknown",
-                notification.alarm_state.name,
+                device.alarm_state,
+                notification.state_code,
             )
         self._notify_device_update(device)
+        self._notify_alarm(device, notification.state_code, payload)
 
     def _handle_gateway_update(
         self, sub_id: int, sub_device: SubDevice, source: UpdateSource
@@ -552,12 +596,17 @@ class ElroK2Hub(ElroHub):
         device.model_name = ", ".join(profile.model_hints) or profile.name
         device.capabilities = profile.capabilities
         device.mains_powered = profile.mains_powered
-        device.battery_level = sub_device.battery_pct
+        device.mute_action = profile.mute_action
+        device.report_battery(sub_device.battery_pct)
         device.signal_bars = sub_device.signal_bars
-        device.alarm_state = sub_device.alarm_state.name
+        device.alarm_state = _alarm_state_name(
+            sub_device.alarm_state,
+            sub_device.raw_status[4:6],
+            profile.capabilities,
+        )
         device.raw_status = sub_device.raw_status
         device.state = _map_state(
-            sub_device.alarm_state,
+            device.alarm_state,
             {capability.key for capability in profile.capabilities},
             sub_device.valve_open,
         )
@@ -590,6 +639,9 @@ class AlarmNotification(NamedTuple):
     signal_bars: int
     battery_pct: int
     alarm_state: AlarmState
+    # The state byte itself, upper case: alarm_state is UNKNOWN for every byte
+    # the library has no name for.
+    state_code: str
 
 
 def _decode_alarm_message(payload: str) -> AlarmNotification | None:
@@ -605,7 +657,7 @@ def _decode_alarm_message(payload: str) -> AlarmNotification | None:
         [10:14] raw device type
         [14:16] signal bars
         [16:18] battery byte (& 0x7F -> percentage)
-        [18:20] alarm state ("BB" alert, "55" alarm, "AA" clear, ...)
+        [18:20] state byte ("AA" clear, "19" smoke, "17"/"BB" test, ...)
         [20:22] sub-state (purpose unknown)
         [22:28] trailer (purpose unknown)
 
@@ -629,8 +681,9 @@ def _decode_alarm_message(payload: str) -> AlarmNotification | None:
     if sub_id == 0:
         return None
 
+    state_code = payload[18:20].upper()
     try:
-        alarm_state = AlarmState(payload[18:20].upper())
+        alarm_state = AlarmState(state_code)
     except ValueError:
         alarm_state = AlarmState.UNKNOWN
 
@@ -640,14 +693,42 @@ def _decode_alarm_message(payload: str) -> AlarmNotification | None:
         signal_bars=signal_bars,
         battery_pct=battery_pct,
         alarm_state=alarm_state,
+        state_code=state_code,
     )
 
 
-def _map_state(
-    alarm_state: AlarmState, capability_keys: set[str], valve_open: bool | None
+def _alarm_state_name(
+    alarm_state: AlarmState,
+    state_code: str,
+    capabilities: tuple[DeviceCapability, ...],
 ) -> str:
-    """Map a library ``AlarmState`` onto this integration's state strings."""
-    triggered = alarm_state in _TRIGGERED_STATES
+    """Name the alarm state of a device, reading the state byte where needed.
+
+    Only for a device with a hazard to report. A contact sensor and a
+    thermostat keep the library's reading, and so does a device with
+    measurements only, whose status bytes are not known to hold a state byte.
+    """
+    hazard = any(
+        capability.entity_type == "binary_sensor"
+        and capability.key not in _NOT_A_HAZARD
+        for capability in capabilities
+    )
+    if hazard:
+        state_code = state_code.upper()
+        if state_code in STATE_CODES_TEST:
+            return ALARM_STATE_TEST
+        if state_code in STATE_CODES_ALARM:
+            return AlarmState.ALARM.name
+        if state_code in STATE_CODES_SILENCED:
+            return AlarmState.SILENCED.name
+    return alarm_state.name
+
+
+def _map_state(
+    alarm_state: str, capability_keys: set[str], valve_open: bool | None
+) -> str:
+    """Map an alarm state name onto this integration's state strings."""
+    triggered = alarm_state in TRIGGERED_ALARM_STATES
 
     if "door" in capability_keys:
         return DEVICE_STATE_OPEN if triggered else DEVICE_STATE_CLOSED
@@ -657,7 +738,9 @@ def _map_state(
 
     if triggered:
         return DEVICE_STATE_ALARM
-    if alarm_state in (AlarmState.CLEAR, AlarmState.SILENCED):
+    if alarm_state == ALARM_STATE_TEST:
+        return DEVICE_STATE_TEST_ALARM
+    if alarm_state in (AlarmState.CLEAR.name, AlarmState.SILENCED.name):
         return DEVICE_STATE_NORMAL
-    # FAULT and anything the library could not decode.
+    # FAULT and any state byte nobody has a name for.
     return DEVICE_STATE_UNKNOWN

@@ -15,6 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     ATTR_BATTERY_LEVEL,
+    ATTR_LAST_ALARM_CODE,
     DEVICE_STATE_ALARM,
     DEVICE_STATE_OPEN,
     PROTOCOL_K2,
@@ -45,6 +46,8 @@ _CAPABILITY_DEVICE_CLASSES: dict[str, BinarySensorDeviceClass] = {
 # K1 device types that report an alarm, with the name their entity gets.
 _K1_ALARM_NAMES = {
     ElroDeviceTypes.CO_ALARM: "CO Alarm",
+    ElroDeviceTypes.SMOKE_ALARM: "Smoke Alarm",
+    ElroDeviceTypes.GAS_ALARM: "Gas Alarm",
     ElroDeviceTypes.WATER_ALARM: "Water Alarm",
     ElroDeviceTypes.HEAT_ALARM: "Heat Alarm",
     ElroDeviceTypes.FIRE_ALARM: "Fire Alarm",
@@ -79,9 +82,11 @@ def _create_binary_sensors_for_device(
             if capability.entity_type == "binary_sensor"
         ]
 
-    if device.device_type == ElroDeviceTypes.DOOR_WINDOW_SENSOR:
+    # A K1 reports a family of type codes per kind of device; k1_type folds
+    # them onto one. A temperature sensor is recognised but has no entity here.
+    if device.k1_type == ElroDeviceTypes.DOOR_WINDOW_SENSOR:
         return [ElroConnectsDoorWindowSensor(device, hub, created)]
-    if device.device_type in _K1_ALARM_NAMES:
+    if device.k1_type in _K1_ALARM_NAMES:
         return [ElroConnectsAlarmSensor(device, hub, created)]
     return []
 
@@ -107,6 +112,8 @@ class ElroConnectsBinarySensor(ElroEntity, BinarySensorEntity):
                 attrs["state_code"] = self._device.raw_status[4:6]
         if self._device.signal_bars is not None:
             attrs["signal_bars"] = self._device.signal_bars
+        if self._device.last_alarm_code:
+            attrs[ATTR_LAST_ALARM_CODE] = self._device.last_alarm_code
 
         return attrs
 
@@ -145,12 +152,20 @@ class ElroConnectsAlarmSensor(ElroConnectsBinarySensor):
     @property
     def _sensor_name(self) -> str:
         """Return the sensor name suffix."""
-        return _K1_ALARM_NAMES.get(self._device.device_type or "", "Alarm")
+        return _K1_ALARM_NAMES.get(self._device.k1_type or "", "Alarm")
 
     @property
     def is_on(self) -> bool:
-        """Return true if alarm is triggered."""
+        """Return true if alarm is triggered. A test alarm does not count."""
         return self._device.state == DEVICE_STATE_ALARM
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return additional state attributes."""
+        attrs = super().extra_state_attributes
+        # "test_alarm" while a test sounds, which is_on leaves out.
+        attrs["alarm_state"] = self._device.state
+        return attrs
 
 
 class ElroConnectsCapabilitySensor(ElroConnectsBinarySensor):

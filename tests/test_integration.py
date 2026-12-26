@@ -13,15 +13,17 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import async_capture_events
 
 import custom_components.elro_connects_realtime as integration
-from custom_components.elro_connects_realtime.const import DOMAIN
+from custom_components.elro_connects_realtime.const import DOMAIN, EVENT_ALARM
 from custom_components.elro_connects_realtime.hub import ElroConnectsHub
 
 from .conftest import HUB_ID, FakeGateway, FakeK1Hub
 from .conftest import entry_for as _entry
 from .conftest import registry_device
 from .conftest import state_of as _state
+from .conftest import status_update
 
 SERVICES = ("test_alarm", "sync_devices", "get_device_names", "remove_stale_devices")
 
@@ -66,11 +68,44 @@ async def test_k1_entry_lifecycle(hass: HomeAssistant, fake_k1_hub: FakeK1Hub) -
     hub_device = registry_device(hass, entry.entry_id, HUB_ID)
     assert hub_device is not None and hub_device.sw_version is None
 
-    # A pushed alarm reaches the entity without a poll.
+    # A pushed alarm reaches the entity without a poll, and the event bus.
+    events = async_capture_events(hass, EVENT_ALARM)
     fake_k1_hub.push({"cmdId": 25, "answer_content": "0000000001"})
     await asyncio.sleep(0.05)
     await hass.async_block_till_done()
     assert _state(hass, "binary_sensor.kitchen_fire_alarm") == "on"
+    assert [event.data for event in events] == [
+        {
+            "hub_id": HUB_ID,
+            "sub_id": 1,
+            "name": "Kitchen",
+            "device_type": "0005",
+            "code": None,
+            "state": "alarm",
+            "payload": "0000000001",
+        }
+    ]
+
+    # A test alarm reported in a status is not an alarm.
+    fake_k1_hub.push(status_update(1, "0005", "0464BB00"))
+    await asyncio.sleep(0.05)
+    await hass.async_block_till_done()
+    alarm = hass.states.get("binary_sensor.kitchen_fire_alarm")
+    assert alarm is not None and alarm.state == "off"
+    assert alarm.attributes["alarm_state"] == "test_alarm"
+    assert alarm.attributes["state_code"] == "BB"
+
+    # The detector has a silence button, the door sensor has none.
+    assert hass.states.get("button.front_door_silence") is None
+    await hass.services.async_call(
+        "button", "press", {"entity_id": "button.kitchen_silence"}, blocking=True
+    )
+    await asyncio.sleep(0.05)
+    assert fake_k1_hub.commands[-1] == {
+        "cmdId": 1,
+        "device_ID": 1,
+        "device_status": "00000000",
+    }
 
     for service in SERVICES:
         assert hass.services.has_service(DOMAIN, service)
@@ -195,6 +230,29 @@ async def test_k2_entry_lifecycle(
     )
     assert gateway.actions == [(1, "BB000000")]
     assert gateway.max_concurrent_activations == 1
+
+    # GitHub issue #8. Real smoke (19) turns the sensor on; a press on the
+    # test button (17) does not, and both reach the event bus.
+    events = async_capture_events(hass, EVENT_ALARM)
+    for code, expected, name in (("19", "on", "ALARM"), ("17", "off", "TEST")):
+        payload = "000000" "0001" "0003" "04" "5F" + code + "00" "000000"
+        hub._on_gateway_message({"msg": {"alarmMessage": payload}}, "127.0.0.1")
+        await hass.async_block_till_done()
+        heat = hass.states.get("binary_sensor.heat_alarm_1_heat")
+        assert heat is not None and heat.state == expected, code
+        assert heat.attributes["alarm_state"] == name
+        assert heat.attributes["last_alarm_code"] == code
+    assert [(e.data["sub_id"], e.data["code"], e.data["state"]) for e in events] == [
+        (1, "19", "alarm"),
+        (1, "17", "test_alarm"),
+    ]
+
+    # The detector has a silence button, the contact sensor has none.
+    assert hass.states.get("button.door_contact_sensor_2_silence") is None
+    await hass.services.async_call(
+        "button", "press", {"entity_id": "button.heat_alarm_1_silence"}, blocking=True
+    )
+    assert gateway.actions[-1] == (1, "50000000")
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

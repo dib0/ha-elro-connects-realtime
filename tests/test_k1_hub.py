@@ -15,8 +15,11 @@ from custom_components.elro_connects_realtime.const import (
     DEVICE_STATE_CLOSED,
     DEVICE_STATE_NORMAL,
     DEVICE_STATE_OPEN,
+    DEVICE_STATE_TEST_ALARM,
     DEVICE_STATE_UNKNOWN,
+    K1_DEVICE_TYPES,
     ElroDeviceTypes,
+    k1_device_type,
 )
 from custom_components.elro_connects_realtime.device import ElroDevice
 from custom_components.elro_connects_realtime.hub import ElroConnectsHub
@@ -123,7 +126,7 @@ async def test_bad_datagrams_are_survived(fake_k1_hub: FakeK1Hub) -> None:
         fake_k1_hub.send_raw('{"params": 5}')  # JSON without a data block
         fake_k1_hub.send_raw('{"params": {"data": [1, 2]}}')
         fake_k1_hub.send_raw("hello")
-        fake_k1_hub.push(status_update(1, "0005", "0464BB00"))
+        fake_k1_hub.push(status_update(1, "0005", "04641900"))
         await _settle()
         # The receive path is still alive and only the real message was acked.
         assert hub.devices[1].state == DEVICE_STATE_ALARM
@@ -184,7 +187,24 @@ async def test_start_failure_leaves_nothing_running(socket_enabled: None) -> Non
     ("device_type", "status", "state", "battery", "signal"),
     [
         ("0005", "0464AA00", DEVICE_STATE_NORMAL, 100, 4),
-        ("0005", "0464BB00", DEVICE_STATE_ALARM, 100, 4),
+        # GitHub issue #4: 19 and 22 are a sounding detector, BB is its test.
+        ("0005", "04641900", DEVICE_STATE_ALARM, 100, 4),
+        ("0005", "04642200", DEVICE_STATE_ALARM, 100, 4),
+        ("0005", "04641800", DEVICE_STATE_ALARM, 100, 4),
+        ("0005", "0464BB00", DEVICE_STATE_TEST_ALARM, 100, 4),
+        ("0005", "0464bb00", DEVICE_STATE_TEST_ALARM, 100, 4),
+        ("0005", "04641700", DEVICE_STATE_TEST_ALARM, 100, 4),
+        # Silenced is left as it was: not told apart, so unknown.
+        ("0005", "04641B00", DEVICE_STATE_UNKNOWN, 100, 4),
+        # GitHub issue #5: the other codes of a type behave like the first.
+        ("0013", "04641900", DEVICE_STATE_ALARM, 100, 4),
+        ("0011", "0464AA00", DEVICE_STATE_NORMAL, 100, 4),
+        ("100E", "0464BB00", DEVICE_STATE_TEST_ALARM, 100, 4),
+        ("2101", "04645500", DEVICE_STATE_OPEN, 100, 4),
+        # A temperature sensor's status bytes are not a state.
+        ("0102", "0464AA00", DEVICE_STATE_UNKNOWN, 100, 4),
+        # A type nobody knows is read as a detector, as it always was.
+        ("0999", "04641900", DEVICE_STATE_ALARM, 100, 4),
         ("0005", "04641100", DEVICE_STATE_UNKNOWN, 100, 4),
         ("0101", "0464AA00", DEVICE_STATE_CLOSED, 100, 4),
         ("0101", "04645500", DEVICE_STATE_OPEN, 100, 4),
@@ -209,6 +229,91 @@ def test_status_decoding(
         signal,
     )
     assert device.raw_status == (status or None)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("0000", ElroDeviceTypes.CO_ALARM),
+        ("200e", ElroDeviceTypes.CO_ALARM),
+        ("0001", ElroDeviceTypes.SMOKE_ALARM),
+        ("100A", ElroDeviceTypes.GAS_ALARM),
+        ("0011", ElroDeviceTypes.HEAT_ALARM),
+        ("0012", ElroDeviceTypes.WATER_ALARM),
+        ("0013", ElroDeviceTypes.FIRE_ALARM),
+        ("0102", ElroDeviceTypes.TEMPERATURE_SENSOR),
+        ("1101", ElroDeviceTypes.DOOR_WINDOW_SENSOR),
+        ("0999", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_type_codes(code: str | None, expected: str | None) -> None:
+    assert k1_device_type(code) == expected
+    # No code is claimed by two types.
+    assert len(K1_DEVICE_TYPES) == 55
+
+
+def test_battery_level_is_the_median_of_recent_readings() -> None:
+    device = ElroDevice(1, HUB_ID)
+    seen = []
+    # The readings of GitHub issue #8, then a new battery.
+    for reading in (71, 75, 79, 71, 75, 79, 71, 100, 100, 100):
+        device.report_battery(reading)
+        seen.append(device.battery_level)
+    assert seen == [71, 75, 75, 75, 75, 75, 75, 75, 79, 100]
+
+    # "No reading" is passed on at once, and the history starts again.
+    device.report_battery(255)
+    assert device.battery_level == 255
+    device.report_battery(40)
+    assert device.battery_level == 40
+
+
+async def test_silence_and_family_test_payload(
+    fake_k1_hub: FakeK1Hub, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake_k1_hub.statuses[3] = ("0013", "0464AA00")  # fire alarm, a later code
+    fake_k1_hub.statuses[4] = ("0102", "0464AA00")  # temperature sensor
+    fake_k1_hub.statuses[5] = ("0999", "0464AA00")  # nobody knows
+    hub = ElroConnectsHub("127.0.0.1", HUB_ID, port=fake_k1_hub.port)
+    await hub.async_start()
+    await _settle()
+    alarms: list[tuple[int, str | None, str]] = []
+    hub.add_alarm_callback(
+        lambda d, code, payload: alarms.append((d.id, code, payload))
+    )
+    try:
+        assert [hub.devices[n].supports_silence for n in (1, 2, 3, 4, 5)] == [
+            True,
+            False,
+            True,
+            False,
+            False,
+        ]
+        await hub.async_silence_device_alarm(1)
+        await hub.async_silence_device_alarm(2)  # a door sensor: nothing sent
+        await hub.async_silence_device_alarm(99)
+        await hub.async_test_device_alarm(3)
+        await _settle()
+        assert [c for c in fake_k1_hub.commands if c["cmdId"] == 1] == [
+            {"cmdId": 1, "device_ID": 1, "device_status": "00000000"},
+            # Every code of the fire alarm family gets the fire alarm test.
+            {"cmdId": 1, "device_ID": 3, "device_status": "17000000"},
+        ]
+        assert "has no alarm to silence" in caplog.text
+
+        # An unknown type is named in the log, once however often it reports.
+        fake_k1_hub.push(status_update(5, "0999", "0464AA00"))
+        await _settle()
+        assert caplog.text.count("reports type code 0999") == 1
+        assert "type code 0102" not in caplog.text
+
+        fake_k1_hub.push({"cmdId": 25, "answer_content": "0000000003"})
+        await _settle()
+        assert alarms == [(3, None, "0000000003")]
+    finally:
+        await hub.async_stop()
 
 
 def test_name_decoding() -> None:
