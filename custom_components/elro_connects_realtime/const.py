@@ -78,19 +78,84 @@ class ElroCommands:
 
 
 class ElroDeviceTypes:
-    """ELRO device type constants."""
+    """K1 device types, each named by the first of the codes a hub reports for it."""
 
     CO_ALARM = "0000"
-    WATER_ALARM = "0004"
+    SMOKE_ALARM = "0001"
+    GAS_ALARM = "0002"
     HEAT_ALARM = "0003"
+    WATER_ALARM = "0004"
     FIRE_ALARM = "0005"
     DOOR_WINDOW_SENSOR = "0101"
+    # Recognised so the device is not reported as unknown. It gets no
+    # measurement entities: the layout of its K1 status bytes is not confirmed.
+    TEMPERATURE_SENSOR = "0102"
 
+
+# A K1 hub reports a family of codes per device type, not just the first one.
+# The families are those of jbouwh/lib-elro-connects (elro/device.py,
+# DeviceType); of the later codes, 0011, 0013 and 0102 have been seen on a hub
+# by a user of this integration (GitHub issue #5).
+_K1_TYPE_FAMILIES: dict[str, list[str]] = {
+    ElroDeviceTypes.CO_ALARM: ("0000 1000 2000 0008 1008 2008 000E 100E 200E".split()),
+    ElroDeviceTypes.GAS_ALARM: "0002 1002 2002 1006 000A 100A 200A".split(),
+    ElroDeviceTypes.SMOKE_ALARM: "0001 1001 2001 0009 1009 2009".split(),
+    ElroDeviceTypes.WATER_ALARM: (
+        "0004 1004 2004 000C 100C 200C 0012 1012 2012".split()
+    ),
+    ElroDeviceTypes.HEAT_ALARM: (
+        "0003 1003 2003 000B 100B 200B 0011 1011 2011".split()
+    ),
+    ElroDeviceTypes.FIRE_ALARM: (
+        "0005 1109 2109 000D 100D 200D 0013 1013 2013".split()
+    ),
+    ElroDeviceTypes.TEMPERATURE_SENSOR: "0102 1102 2102".split(),
+    ElroDeviceTypes.DOOR_WINDOW_SENSOR: "0101 1101 2101".split(),
+}
+
+# Every K1 type code, mapped to the ElroDeviceTypes member it belongs to.
+K1_DEVICE_TYPES: dict[str, str] = {
+    code: device_type
+    for device_type, codes in _K1_TYPE_FAMILIES.items()
+    for code in codes
+}
+
+# The K1 types that sound an alarm.
+K1_ALARM_TYPES = frozenset(
+    {
+        ElroDeviceTypes.CO_ALARM,
+        ElroDeviceTypes.SMOKE_ALARM,
+        ElroDeviceTypes.GAS_ALARM,
+        ElroDeviceTypes.HEAT_ALARM,
+        ElroDeviceTypes.WATER_ALARM,
+        ElroDeviceTypes.FIRE_ALARM,
+    }
+)
+
+
+def k1_device_type(code: str | None) -> str | None:
+    """Return the ElroDeviceTypes member for a K1 type code, None if unknown."""
+    return K1_DEVICE_TYPES.get((code or "").upper())
+
+
+# The state byte of a detector, the third byte of its status on both hub
+# generations. Sources: the table in jbouwh/lib-elro-connects (elro/device.py,
+# DEVICE_STATE) and, for 17, 19 and 1B on a K2, frames captured from FR5002R
+# smoke alarms during a test press, real smoke and after silencing (GitHub
+# issue #8). 18 ("temperature alarm") and 22 come from that table alone.
+STATE_CODE_NORMAL = "AA"
+STATE_CODES_ALARM = frozenset({"18", "19", "22", "55"})
+# The detector sounds because its test button was pressed, or because a test
+# was requested through the hub. Kept apart from a real alarm, so an automation
+# on the alarm entity is not set off by a test.
+STATE_CODES_TEST = frozenset({"17", "BB"})
+STATE_CODES_SILENCED = frozenset({"15", "1B", "50"})
 
 # Device state constants
 DEVICE_STATE_UNKNOWN = "unknown"
 DEVICE_STATE_NORMAL = "normal"
 DEVICE_STATE_ALARM = "alarm"
+DEVICE_STATE_TEST_ALARM = "test_alarm"
 DEVICE_STATE_OPEN = "open"
 DEVICE_STATE_CLOSED = "closed"
 
@@ -108,3 +173,9 @@ ATTR_DEVICE_ID = "device_id"
 ATTR_DEVICE_TYPE = "device_type"
 ATTR_BATTERY_LEVEL = "battery_level"
 ATTR_LAST_SEEN = "last_seen"
+ATTR_LAST_ALARM_CODE = "last_alarm_code"
+
+# Fired on the Home Assistant event bus for every alarm frame a hub sends: a
+# real alarm, a test, or a detector reporting itself clear again. An alarm is a
+# short pulse, so an event is easier to act on than a state change.
+EVENT_ALARM = f"{DOMAIN}_alarm"

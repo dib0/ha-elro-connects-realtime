@@ -33,9 +33,16 @@ plain-text UDP implementation. If you only have K2 hardware, also have a look at
 |-------------|--------------|----------|
 | Door/Window Sensor | `door` | Open/Closed status, Battery level |
 | Fire Alarm | `safety` | Alarm status, Battery level |
+| Smoke Alarm | `safety` | Alarm status, Battery level |
 | CO Alarm | `safety` | Alarm status, Battery level |
+| Gas Alarm | `safety` | Alarm status, Battery level |
 | Heat Alarm | `safety` | Alarm status, Battery level |
 | Water Alarm | `safety` | Alarm status, Battery level |
+| Temperature Sensor | – | Recognised, battery level only: its measurements are not decoded yet |
+
+A K1 reports several type codes per kind of device (a heat alarm can be `0003`, `0011`
+and others); all of them are recognised. A device whose code is not known gets a battery
+sensor only, and a warning in the log names the code — please report it.
 
 ### K2 hubs
 
@@ -182,10 +189,26 @@ After setup, you'll see entities for each of your ELRO Connects devices:
   - State: `on` (open) / `off` (closed)
 - **Alarm Devices**: Show as `binary_sensor.device_name_alarm`
   - State: `on` (alarm triggered) / `off` (normal)
+  - **A test is not an alarm.** While a detector sounds because of its test button or the
+    `test_alarm` service, the entity stays `off` and its `alarm_state` attribute reads
+    `TEST` (K2) or `test_alarm` (K1). One exception: a K1 hub announces a sounding
+    detector with a separate alarm message that is not known to tell a test from a real
+    alarm, so on a K1 a test can still turn the entity on.
+  - Attributes: `state_code` is the raw state byte of the last status, and on a K2
+    `last_alarm_code` is the state byte of the last alarm frame.
+
+#### Buttons
+- **Silence**: `button.device_name_silence`, on every device that sounds an alarm. It
+  sends the command the ELRO app uses to silence a sounding detector. This command comes
+  from the app and from [jbouwh/lib-elro-connects][jbouwh-lib]; it has not been
+  confirmed on hardware by this integration, so please report how it behaves.
+
+[jbouwh-lib]: https://github.com/jbouwh/lib-elro-connects
 
 #### Sensors
 - **Battery Levels**: Show as `sensor.device_name_battery`
-  - Value: Battery percentage (0-100%)
+  - Value: Battery percentage (0-100%). A detector's reading wanders by a few percent
+    from one poll to the next, so the value shown is the median of the last five.
   - Every K2 sub-device gets one. Mains-powered devices without backup cells
     (smart sockets, lighting modules, the outdoor siren) report `unknown`
     instead of a misleading 0%.
@@ -193,6 +216,42 @@ After setup, you'll see entities for each of your ELRO Connects devices:
   default) plus any measurements the device reports, such as
   `sensor.device_name_co2`, `sensor.device_name_temperature` and
   `sensor.device_name_humidity`
+
+### Alarm event
+
+Every alarm frame a hub sends is also fired as an `elro_connects_realtime_alarm` event.
+An alarm is a short pulse, which an event catches more reliably than a state change.
+
+| Field | Meaning |
+|---|---|
+| `hub_id` | Device ID of the hub (`ST_...`) |
+| `sub_id` | Number of the device on that hub |
+| `name` | Name of the device |
+| `device_type` | Type code of the device |
+| `code` | State byte of the frame, K2 only: `19`, `22`, `18`, `55` alarm; `17`, `BB` test; `1B`, `15`, `50` silenced; `AA` clear |
+| `state` | What the integration made of it: `alarm`, `test_alarm`, `normal` or `unknown` |
+| `payload` | The frame as the hub sent it |
+
+```yaml
+automation:
+  - alias: "Real alarm on any detector"
+    trigger:
+      - platform: event
+        event_type: elro_connects_realtime_alarm
+        event_data:
+          state: alarm
+    action:
+      - service: notify.mobile_app_your_phone
+        data:
+          title: "ALARM"
+          message: "{{ trigger.event.data.name }} is sounding"
+```
+
+Codes `19`, `17` and `1B` were captured from K2 smoke alarms; `18` and `22` come from
+the table in [jbouwh/lib-elro-connects][jbouwh-lib] and have not been seen by this
+integration. A state byte nobody has a name for leaves the entity `off` with
+`alarm_state: UNKNOWN` — if a detector of yours sounds and the entity stays off, please
+open an issue with the `code` from this event.
 
 ### Services
 
@@ -323,7 +382,9 @@ at all — just a `deviceID` and an `alarmMessage` hex payload. Since
 acknowledges it and drops it, so the integration picks it out by field name and
 decodes the payload itself (see `_decode_alarm_message` in `k2_hub.py`).
 
-Press the test button; the log should show `ALARM! K2 device <id> reports ALERT`.
+Press the test button; the log should show
+`K2 alarm frame for device <id> (<name>): TEST (state byte 17)` (or `BB`). A real alarm
+shows `ALARM! K2 device <id> (<name>) reports ALARM`.
 If it instead shows `K2 alarm frame payload not understood` or
 `names unknown sub-device`, that line carries the raw payload — please open an
 issue with it. The detector usually reports itself clear again a second later, so
@@ -337,6 +398,15 @@ python3 elro_test_tool.py --host <hub-ip> --device-id <ST_...> --monitor 120 -v
 
 Frames the library does not route are logged as warnings with their full
 payload, and counted as `Frames not routed` in the closing statistics.
+
+#### Entities belong to the wrong detector after re-pairing
+
+A hub numbers its devices, and entity IDs are built from the name a device had when it
+was first seen. Re-pairing detectors can hand out the numbers in a different order, so
+an entity that was created for the kitchen may now follow the detector on the landing.
+The entity's friendly name follows the hub's name for the device; the entity ID does
+not. Rename the entity IDs in Home Assistant, or delete the devices and reload the
+integration to have them created afresh.
 
 #### Connection Failed
 - Verify the hub IP address is correct

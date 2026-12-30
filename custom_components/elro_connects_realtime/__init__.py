@@ -32,6 +32,7 @@ from .const import (
     DATA_CREATED_UNIQUE_IDS,
     DEFAULT_DEBUG_LOGGING,
     DOMAIN,
+    EVENT_ALARM,
     K2_PROTOCOL_LOGGER,
     PROTOCOL_AUTO,
     PROTOCOL_K1,
@@ -47,7 +48,11 @@ from .models import ElroHub
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
+PLATFORMS: list[Platform] = [
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.SENSOR,
+]
 
 # Loggers the debug_logging option raises to DEBUG: this integration's own
 # package and the K2 protocol library, which is where the wire-level detail
@@ -323,6 +328,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hub = ElroConnectsHub(host=host, device_id=hub_id)
 
     hub.registry_device_id = hub_device.id
+
+    def fire_alarm_event(device: ElroDevice, code: str | None, payload: str) -> None:
+        """Put an alarm frame on the event bus; see EVENT_ALARM."""
+        hass.bus.async_fire(
+            EVENT_ALARM,
+            {
+                "hub_id": hub_id,
+                "sub_id": device.id,
+                "name": device.name,
+                "device_type": device.device_type,
+                # The state byte; None for a K1, whose frame is not decoded.
+                "code": code,
+                "state": device.state,
+                "payload": payload,
+            },
+        )
+
+    hub.add_alarm_callback(fire_alarm_event)
 
     coordinator = ElroConnectsCoordinator(hass, entry, hub)
 

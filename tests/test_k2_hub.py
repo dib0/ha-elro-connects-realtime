@@ -7,6 +7,7 @@ import logging
 
 import pytest
 from elro_connects_k2_protocol.models import AlarmState
+from elro_connects_k2_protocol.parser import parse_status_record
 
 from custom_components.elro_connects_realtime import k2_hub
 from custom_components.elro_connects_realtime.const import (
@@ -14,10 +15,12 @@ from custom_components.elro_connects_realtime.const import (
     DEVICE_STATE_CLOSED,
     DEVICE_STATE_NORMAL,
     DEVICE_STATE_OPEN,
+    DEVICE_STATE_TEST_ALARM,
     DEVICE_STATE_UNKNOWN,
 )
 from custom_components.elro_connects_realtime.k2_hub import (
     ElroK2Hub,
+    _alarm_state_name,
     _decode_alarm_message,
     _map_state,
 )
@@ -70,6 +73,39 @@ async def test_start_sync_push_and_stop(
         await _settle()
         assert heat.state == DEVICE_STATE_NORMAL
 
+        # GitHub issue #8: 19 is real smoke, 17 and BB are a test press.
+        alarms: list[tuple[int, str | None, str]] = []
+        hub.add_alarm_callback(lambda d, code, _: alarms.append((d.id, code, d.state)))
+        for code, state, name in (
+            ("19", DEVICE_STATE_ALARM, "ALARM"),
+            ("17", DEVICE_STATE_TEST_ALARM, "TEST"),
+            ("bb", DEVICE_STATE_TEST_ALARM, "TEST"),
+            ("1B", DEVICE_STATE_NORMAL, "SILENCED"),
+        ):
+            fake_k2_hub.send(
+                {"msg": {"alarmMessage": ALARM_PAYLOAD.format(state=code)}}
+            )
+            await _settle()
+            assert (heat.state, heat.alarm_state) == (state, name), code
+            assert heat.last_alarm_code == code.upper()
+        assert alarms == [
+            (1, "19", DEVICE_STATE_ALARM),
+            (1, "17", DEVICE_STATE_TEST_ALARM),
+            (1, "BB", DEVICE_STATE_TEST_ALARM),
+            (1, "1B", DEVICE_STATE_NORMAL),
+        ]
+
+        # The poll reads the same byte: silenced after an alarm, then smoke.
+        fake_k2_hub.records = ["010003405F1B00", "020101305FAA00"]
+        await hub.async_sync_devices()
+        assert (heat.state, heat.alarm_state) == (DEVICE_STATE_NORMAL, "SILENCED")
+        fake_k2_hub.records = ["010003405F1900", "020101305FAA00"]
+        await hub.async_sync_devices()
+        assert (heat.state, heat.alarm_state) == (DEVICE_STATE_ALARM, "ALARM")
+        fake_k2_hub.records = ["010003405FAA00", "020101305FAA00"]
+        await hub.async_sync_devices()
+        assert heat.state == DEVICE_STATE_NORMAL
+
         # Frames that lead nowhere must not disturb anything.
         before = hub.frames_received
         fake_k2_hub.send({"msg": {"alarmMessage": "tooshort"}})
@@ -94,6 +130,18 @@ async def test_start_sync_push_and_stop(
         await _settle()
         assert [m["rev_str2"] for m in fake_k2_hub.commands(1)] == ["BB000000"]
         assert "does not support an alarm test" in caplog.text
+
+        # Silence: the same, with the payload the vendor app sends.
+        assert (heat.supports_silence, door.supports_silence) == (True, False)
+        await hub.async_silence_device_alarm(1)
+        await hub.async_silence_device_alarm(2)
+        await hub.async_silence_device_alarm(42)
+        await _settle()
+        assert [m["rev_str2"] for m in fake_k2_hub.commands(1)] == [
+            "BB000000",
+            "50000000",
+        ]
+        assert "does not support silence" in caplog.text
 
         # A renamed device is picked up by the name refresh.
         fake_k2_hub.names = {1: "Landing", 2: "Back door", 9: "Gone"}
@@ -169,17 +217,23 @@ def test_route_lookup_is_skipped_for_a_host_name() -> None:
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        (ALARM_PAYLOAD.format(state="55"), (1, "0003", 4, 95, AlarmState.ALARM)),
-        (ALARM_PAYLOAD.format(state="bb"), (1, "0003", 4, 95, AlarmState.ALERT)),
-        # An unknown state byte is kept as UNKNOWN rather than dropped.
-        (ALARM_PAYLOAD.format(state="12"), (1, "0003", 4, 95, AlarmState.UNKNOWN)),
+        (ALARM_PAYLOAD.format(state="55"), (1, "0003", 4, 95, AlarmState.ALARM, "55")),
+        (ALARM_PAYLOAD.format(state="bb"), (1, "0003", 4, 95, AlarmState.ALERT, "BB")),
+        # A byte the library has no name for is UNKNOWN there; the byte itself
+        # is kept.
+        (
+            ALARM_PAYLOAD.format(state="19"),
+            (1, "0003", 4, 95, AlarmState.UNKNOWN, "19"),
+        ),
+        # Captured from an FR5002R (type 0013) in real smoke, GitHub issue #8.
+        ("000CA100010013044B1945FF0A48", (1, "0013", 4, 75, AlarmState.UNKNOWN, "19")),
         ("0000000000" + "0" * 18, None),  # sub-device 0
         ("zzzzzz" + "zz" * 11, None),  # not hex
         ("0000", None),  # too short
     ],
 )
 def test_alarm_message_decoding(
-    payload: str, expected: tuple[int, str, int, int, AlarmState] | None
+    payload: str, expected: tuple[int, str, int, int, AlarmState, str] | None
 ) -> None:
     decoded = _decode_alarm_message(payload)
     assert (tuple(decoded) if decoded else None) == expected
@@ -188,22 +242,58 @@ def test_alarm_message_decoding(
 @pytest.mark.parametrize(
     ("alarm_state", "capabilities", "valve_open", "expected"),
     [
-        (AlarmState.ALARM, {"smoke"}, None, DEVICE_STATE_ALARM),
-        (AlarmState.ALERT, {"smoke"}, None, DEVICE_STATE_ALARM),
-        (AlarmState.CLEAR, {"smoke"}, None, DEVICE_STATE_NORMAL),
-        (AlarmState.SILENCED, {"smoke"}, None, DEVICE_STATE_NORMAL),
-        (AlarmState.FAULT, {"smoke"}, None, DEVICE_STATE_UNKNOWN),
-        (AlarmState.OPEN, {"door"}, None, DEVICE_STATE_OPEN),
-        (AlarmState.CLEAR, {"door"}, None, DEVICE_STATE_CLOSED),
+        ("ALARM", {"smoke"}, None, DEVICE_STATE_ALARM),
+        ("TEST", {"smoke"}, None, DEVICE_STATE_TEST_ALARM),
+        ("CLEAR", {"smoke"}, None, DEVICE_STATE_NORMAL),
+        ("SILENCED", {"smoke"}, None, DEVICE_STATE_NORMAL),
+        ("FAULT", {"smoke"}, None, DEVICE_STATE_UNKNOWN),
+        ("UNKNOWN", {"smoke"}, None, DEVICE_STATE_UNKNOWN),
+        ("OPEN", {"door"}, None, DEVICE_STATE_OPEN),
+        ("ALERT", {"door"}, None, DEVICE_STATE_OPEN),
+        ("CLEAR", {"door"}, None, DEVICE_STATE_CLOSED),
         # A thermostat repurposes the alarm byte; the valve field decides.
-        (AlarmState.ALARM, {"valve"}, False, DEVICE_STATE_CLOSED),
-        (AlarmState.CLEAR, {"valve"}, True, DEVICE_STATE_OPEN),
+        ("ALARM", {"valve"}, False, DEVICE_STATE_CLOSED),
+        ("CLEAR", {"valve"}, True, DEVICE_STATE_OPEN),
     ],
 )
 def test_state_mapping(
-    alarm_state: AlarmState,
+    alarm_state: str,
     capabilities: set[str],
     valve_open: bool | None,
     expected: str,
 ) -> None:
     assert _map_state(alarm_state, capabilities, valve_open) == expected
+
+
+@pytest.mark.parametrize(
+    ("record", "state_code", "expected"),
+    [
+        # A heat alarm (0003): the state byte decides.
+        ("010003405FAA00", "AA", "CLEAR"),
+        ("010003405FAA00", "19", "ALARM"),
+        ("010003405FAA00", "22", "ALARM"),
+        ("010003405FAA00", "18", "ALARM"),
+        ("010003405FAA00", "55", "ALARM"),
+        ("010003405FAA00", "17", "TEST"),
+        ("010003405FAA00", "BB", "TEST"),
+        ("010003405FAA00", "1b", "SILENCED"),
+        ("010003405FAA00", "50", "SILENCED"),
+        ("010003405FAA00", "11", "FAULT"),
+        ("010003405FAA00", "7C", "UNKNOWN"),
+        # A contact sensor (0101) keeps the library's reading: BB stays ALERT.
+        ("020101305FAA00", "BB", "ALERT"),
+        ("020101305FAA00", "19", "UNKNOWN"),
+        # Measurements only (0018) and a thermostat (0215): no state byte.
+        ("030018405FAA00", "19", "UNKNOWN"),
+        ("040215405FAA00", "19", "UNKNOWN"),
+    ],
+)
+def test_alarm_state_naming(record: str, state_code: str, expected: str) -> None:
+    device = parse_status_record(record)
+    assert device is not None
+    try:
+        library_state = AlarmState(state_code.upper())
+    except ValueError:
+        library_state = AlarmState.UNKNOWN
+    name = _alarm_state_name(library_state, state_code, device.profile.capabilities)
+    assert name == expected
